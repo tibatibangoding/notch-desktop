@@ -11,6 +11,7 @@ public final class DependencyContainer {
     public let agentQueueManager: AgentQueueManager
     public let hookInstaller: HookInstallerService
     public let mediaManager: MediaControllerManager
+    public let discordWebManager: DiscordWebViewManager
     public let discordManager: DiscordRPCManager
     public let converterManager: ConverterManager
     public let updateChecker: UpdateCheckerService
@@ -43,10 +44,16 @@ public final class DependencyContainer {
             appState: resolvedAppState,
             settingsStore: resolvedSettingsStore
         )
+        let discordWeb = DiscordWebViewManager(
+            appState: resolvedAppState,
+            settingsStore: resolvedSettingsStore
+        )
         let discord = DiscordRPCManager(
             appState: resolvedAppState,
             settingsStore: resolvedSettingsStore
         )
+        discord.voiceOnlySessionMode = true
+        discordWeb.attachDesktopVoiceRPC(discord)
         let converter = ConverterManager(settingsStore: resolvedSettingsStore)
         let updates = UpdateCheckerService()
 
@@ -65,6 +72,7 @@ public final class DependencyContainer {
             },
             discord: {
                 MiniDiscordView(
+                    webManager: discordWeb,
                     manager: discord,
                     appState: resolvedAppState,
                     settingsStore: resolvedSettingsStore,
@@ -89,6 +97,7 @@ public final class DependencyContainer {
             queueManager: queueManager,
             hookInstaller: installer,
             mediaManager: media,
+            discordWebManager: discordWeb,
             discordManager: discord,
             converterManager: converter,
             updateChecker: updates
@@ -101,6 +110,7 @@ public final class DependencyContainer {
         self.agentQueueManager = queueManager
         self.hookInstaller = installer
         self.mediaManager = media
+        self.discordWebManager = discordWeb
         self.discordManager = discord
         self.converterManager = converter
         self.updateChecker = updates
@@ -144,6 +154,7 @@ public final class DependencyContainer {
 
         globalHotkeyManager.unregister()
         mediaManager.stop()
+        discordWebManager.teardown()
         discordManager.teardown()
         notchWindowController.teardown()
         agentQueueManager.stopServer()

@@ -88,6 +88,8 @@ public final class DiscordRPCManager: ObservableObject {
     @Published public private(set) var hasAccessibilityPermission: Bool = AXIsProcessTrusted()
     @Published public var statusNotice: String? = nil
 
+    public var voiceOnlySessionMode: Bool = false
+
     private let appState: AppState
     private let settingsStore: SettingsStore
     private let rpcClient = DiscordRPCClient()
@@ -109,6 +111,7 @@ public final class DiscordRPCManager: ObservableObject {
     private var hasAttemptedAutoConnect: Bool = false
     private var guildNameCache: [String: String] = [:]
     private var channelToGuildId: [String: String] = [:]
+    private var voiceChannelIdsByGuildId: [String: Set<String>] = [:]
     private var countedUnreadMessageIds: Set<String> = []
     private var countedUnreadMessageOrder: [String] = []
     private var guildChannelCache: [String: (channels: [DiscordChannelSummary], sections: [DiscordChannelSection], threadsByParentId: [String: [DiscordChannelSummary]], categories: [DiscordChannelSummary])] = [:]
@@ -1124,9 +1127,47 @@ public final class DiscordRPCManager: ObservableObject {
         }
     }
 
+    public func fetchVoiceChannelIds(forGuildId guildId: String) async -> Set<String> {
+        let normalizedGuildId = guildId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard connectionState == .connected,
+              !normalizedGuildId.isEmpty,
+              normalizedGuildId != "@me" else {
+            return []
+        }
+
+        if let cached = voiceChannelIdsByGuildId[normalizedGuildId] {
+            return cached
+        }
+
+        do {
+            let response = try await sendRPC(
+                cmd: "GET_CHANNELS",
+                args: ["guild_id": normalizedGuildId],
+                timeoutSeconds: 8.0
+            )
+            guard connectionState == .connected else { return [] }
+            let data = (response["data"] as? [String: Any]) ?? [:]
+            let rawChannels = (data["channels"] as? [[String: Any]]) ?? []
+            let summaries = rawChannels.compactMap {
+                DiscordRPCClient.parseSingleChannelSummary(from: $0, fallbackGuildId: normalizedGuildId)
+            }
+            let voiceIds = Set(summaries.filter(\.isVoice).map(\.id))
+            voiceChannelIdsByGuildId[normalizedGuildId] = voiceIds
+            return voiceIds
+        } catch {
+            return []
+        }
+    }
+
     public func joinVoiceChannel(_ channel: DiscordChannelSummary) {
-        guard connectionState == .connected, channel.isVoice else { return }
-        if voiceState.isConnected && voiceState.channelId == channel.id {
+        guard channel.isVoice else { return }
+        joinVoiceChannel(id: channel.id)
+    }
+
+    public func joinVoiceChannel(id channelId: String) {
+        let normalizedId = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard connectionState == .connected, !normalizedId.isEmpty else { return }
+        if voiceState.isConnected && voiceState.channelId == normalizedId {
             return
         }
 
@@ -1135,7 +1176,7 @@ public final class DiscordRPCManager: ObservableObject {
             do {
                 _ = try await self.sendRPC(
                     cmd: "SELECT_VOICE_CHANNEL",
-                    args: Self.selectVoiceChannelArguments(channelId: channel.id, force: true)
+                    args: Self.selectVoiceChannelArguments(channelId: normalizedId, force: true)
                 )
                 self.lastError = nil
                 await self.fetchAndApplyVoiceState(syncSubscriptions: true)
@@ -1321,6 +1362,7 @@ public final class DiscordRPCManager: ObservableObject {
         }
         guildNameCache.removeAll()
         guildChannelCache.removeAll()
+        voiceChannelIdsByGuildId.removeAll()
         discoveredThreadsByGuildId.removeAll()
         discoveredChannelsByGuildId.removeAll()
         mentionCandidatesByGuildId.removeAll()
@@ -1565,6 +1607,7 @@ public final class DiscordRPCManager: ObservableObject {
         guilds = []
         selectedGuildId = nil
         guildChannelCache.removeAll()
+        voiceChannelIdsByGuildId.removeAll()
         harvestedGuildIds.removeAll()
         mentionCandidates = []
         channels = []
@@ -1660,7 +1703,9 @@ public final class DiscordRPCManager: ObservableObject {
 
             await subscribeCoreEvents()
             await fetchAndApplyVoiceState(syncSubscriptions: true)
-            await fetchGuildsAndSelectInitial()
+            if !voiceOnlySessionMode {
+                await fetchGuildsAndSelectInitial()
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -1818,7 +1863,7 @@ public final class DiscordRPCManager: ObservableObject {
             )
         }
 
-        if grantedScopes.isEmpty || grantedScopes.contains("rpc.notifications.read") {
+        if !voiceOnlySessionMode && (grantedScopes.isEmpty || grantedScopes.contains("rpc.notifications.read")) {
             do {
                 _ = try await sendRPC(
                     cmd: "SUBSCRIBE",
