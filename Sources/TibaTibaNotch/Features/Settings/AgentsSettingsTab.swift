@@ -12,6 +12,9 @@ struct AgentsSettingsTab: View {
     @State private var installFeedback: String? = nil
     @State private var installIsError: Bool = false
     @State private var sessionRuleCleared: Bool = false
+    @State private var isInstallingHooks: Bool = false
+    @State private var sessionRuleResetTask: Task<Void, Never>? = nil
+    @State private var copiedAgentResetTask: Task<Void, Never>? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -122,17 +125,21 @@ struct AgentsSettingsTab: View {
                         HStack(spacing: 6) {
                             Image(systemName: "square.and.arrow.down.fill")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text("One-Click Install Hooks")
+                            Text(isInstallingHooks ? "Installing Hooks..." : "One-Click Install Hooks")
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(isInstallingHooks)
 
                     Spacer()
 
                     Button {
                         queueManager.clearSessionAllowRules()
                         sessionRuleCleared = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                        sessionRuleResetTask?.cancel()
+                        sessionRuleResetTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            guard !Task.isCancelled else { return }
                             sessionRuleCleared = false
                         }
                     } label: {
@@ -163,6 +170,12 @@ struct AgentsSettingsTab: View {
         .onAppear {
             portText = String(settingsStore.settings.hookServerPort)
         }
+        .onDisappear {
+            sessionRuleResetTask?.cancel()
+            sessionRuleResetTask = nil
+            copiedAgentResetTask?.cancel()
+            copiedAgentResetTask = nil
+        }
     }
 
     private func agentRow(for agent: AgentKind) -> some View {
@@ -191,7 +204,10 @@ struct AgentsSettingsTab: View {
                 copiedAgent = agent
                 installIsError = false
                 installFeedback = hookInstaller.lastInstallMessage
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                copiedAgentResetTask?.cancel()
+                copiedAgentResetTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    guard !Task.isCancelled else { return }
                     if copiedAgent == agent {
                         copiedAgent = nil
                     }
@@ -259,24 +275,32 @@ struct AgentsSettingsTab: View {
 
     private func installHooks() {
         commitPortIfValid()
-        do {
-            let dir = try hookInstaller.installAllHooks(
-                port: settingsStore.settings.hookServerPort,
-                bearerToken: settingsStore.settings.hookBearerToken
-            )
-            installIsError = false
-            installFeedback = hookInstaller.lastInstallMessage ?? "Installed hooks to \(dir.path)."
-        } catch {
-            installIsError = true
-            installFeedback = "Failed to install hooks: \(error.localizedDescription)"
+        let port = queueManager.validatedPort()
+        let token = settingsStore.settings.hookBearerToken
+        isInstallingHooks = true
+        Task { @MainActor in
+            defer { isInstallingHooks = false }
+            do {
+                let dir = try await hookInstaller.installAllHooksAsync(
+                    port: port,
+                    bearerToken: token
+                )
+                installIsError = false
+                installFeedback = hookInstaller.lastInstallMessage ?? "Installed hooks to \(dir.path)."
+            } catch {
+                installIsError = true
+                installFeedback = "Failed to install hooks: \(error.localizedDescription)"
+            }
         }
     }
 
     private func sendPing(for agent: AgentKind) {
         if queueManager.serverIsRunning {
-            let port = Int(queueManager.serverBoundPort > 0 ? queueManager.serverBoundPort : UInt16(settingsStore.settings.hookServerPort))
+            let port = queueManager.serverBoundPort > 0
+                ? Int(queueManager.serverBoundPort)
+                : queueManager.validatedPort()
             let token = settingsStore.settings.hookBearerToken
-            Task {
+            Task { @MainActor in
                 do {
                     try await hookInstaller.sendTestPing(
                         agent: agent,
@@ -287,15 +311,14 @@ struct AgentsSettingsTab: View {
                     installIsError = false
                     installFeedback = hookInstaller.lastInstallMessage
                 } catch {
-                    queueManager.sendLocalTestPing(agent: agent, interactionType: .toolPermission)
-                    installIsError = false
-                    installFeedback = "Dispatched local test ping for \(agent.displayName)."
+                    installIsError = true
+                    installFeedback = "Test ping failed for \(agent.displayName): \(error.localizedDescription)"
                 }
             }
         } else {
             queueManager.sendLocalTestPing(agent: agent, interactionType: .toolPermission)
             installIsError = false
-            installFeedback = "Dispatched local test ping for \(agent.displayName)."
+            installFeedback = "Server stopped — dispatched local preview ping for \(agent.displayName)."
         }
     }
 }

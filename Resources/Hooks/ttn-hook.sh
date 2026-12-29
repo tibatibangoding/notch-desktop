@@ -28,17 +28,17 @@ CWD="$(pwd)"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --agent) AGENT="${2:-claude_code}"; shift 2 ;;
-    --type) INTERACTION_TYPE="${2:-tool_permission}"; shift 2 ;;
-    --session) SESSION="${2:-}"; shift 2 ;;
-    --title) TITLE="${2:-}"; shift 2 ;;
-    --tool) TOOL="${2:-}"; shift 2 ;;
-    --command) CMD="${2:-}"; shift 2 ;;
-    --args-json) ARGS_JSON="${2:-}"; shift 2 ;;
-    --plan-summary) PLAN_SUMMARY="${2:-}"; shift 2 ;;
-    --question) QUESTION="${2:-}"; shift 2 ;;
-    --cwd) CWD="${2:-$PWD}"; shift 2 ;;
-    --timeout) TIMEOUT="${2:-120}"; shift 2 ;;
+    --agent) if [[ $# -ge 2 ]]; then AGENT="$2"; shift 2; else shift; fi ;;
+    --type) if [[ $# -ge 2 ]]; then INTERACTION_TYPE="$2"; shift 2; else shift; fi ;;
+    --session) if [[ $# -ge 2 ]]; then SESSION="$2"; shift 2; else shift; fi ;;
+    --title) if [[ $# -ge 2 ]]; then TITLE="$2"; shift 2; else shift; fi ;;
+    --tool) if [[ $# -ge 2 ]]; then TOOL="$2"; shift 2; else shift; fi ;;
+    --command) if [[ $# -ge 2 ]]; then CMD="$2"; shift 2; else shift; fi ;;
+    --args-json) if [[ $# -ge 2 ]]; then ARGS_JSON="$2"; shift 2; else shift; fi ;;
+    --plan-summary) if [[ $# -ge 2 ]]; then PLAN_SUMMARY="$2"; shift 2; else shift; fi ;;
+    --question) if [[ $# -ge 2 ]]; then QUESTION="$2"; shift 2; else shift; fi ;;
+    --cwd) if [[ $# -ge 2 ]]; then CWD="$2"; shift 2; else shift; fi ;;
+    --timeout) if [[ $# -ge 2 ]]; then TIMEOUT="$2"; shift 2; else shift; fi ;;
     --non-blocking) BLOCKING="false"; shift ;;
     --blocking) BLOCKING="true"; shift ;;
     -h|--help)
@@ -75,7 +75,17 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 0
 fi
 
-PAYLOAD="$(python3 - "$AGENT" "$INTERACTION_TYPE" "$SESSION" "$TITLE" "$TOOL" "$CMD" "$ARGS_JSON" "$PLAN_SUMMARY" "$QUESTION" "$BLOCKING" "$TIMEOUT" "$CWD" "$STDIN_DATA" <<'PYEOF'
+# Validate/coerce TIMEOUT safely as a positive integer without bash arithmetic injection.
+if [[ "$TIMEOUT" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  TIMEOUT_INT="${TIMEOUT%%.*}"
+else
+  TIMEOUT_INT="120"
+fi
+if [[ -z "$TIMEOUT_INT" || "$TIMEOUT_INT" -lt 1 ]]; then
+  TIMEOUT_INT="120"
+fi
+
+PAYLOAD="$(python3 - "$AGENT" "$INTERACTION_TYPE" "$SESSION" "$TITLE" "$TOOL" "$CMD" "$ARGS_JSON" "$PLAN_SUMMARY" "$QUESTION" "$BLOCKING" "$TIMEOUT_INT" "$CWD" "$STDIN_DATA" <<'PYEOF'
 import json, sys
 
 (
@@ -155,16 +165,18 @@ print(json.dumps(payload))
 PYEOF
 )"
 
-# Validate integer timeout for curl --max-time
-CURL_MAX_TIME="$(python3 -c 'import sys; print(max(5, int(float(sys.argv[1])) + 5))' "$TIMEOUT" 2>/dev/null || echo 125)"
+CURL_MAX_TIME=$((TIMEOUT_INT + 5))
+if [[ "$CURL_MAX_TIME" -lt 5 ]]; then
+  CURL_MAX_TIME=5
+fi
 URL="http://127.0.0.1:${PORT}/api/v1/hooks/request"
 
-CURL_ARGS=(-sS --fail --max-time "$CURL_MAX_TIME" -H "Content-Type: application/json")
+CURL_ARGS=(-sS --fail --max-time "$CURL_MAX_TIME" -H "Content-Type: application/json" -H "Expect:")
 if [[ -n "$TOKEN" ]]; then
   CURL_ARGS+=(-H "Authorization: Bearer ${TOKEN}")
 fi
 
-if RESPONSE="$(curl "${CURL_ARGS[@]}" -X POST --data "$PAYLOAD" "$URL" 2>/dev/null)" && [[ -n "$RESPONSE" ]]; then
+if RESPONSE="$(printf '%s' "$PAYLOAD" | curl "${CURL_ARGS[@]}" -X POST --data-binary @- "$URL" 2>/dev/null)" && [[ -n "$RESPONSE" ]]; then
   printf '%s\n' "$RESPONSE"
 else
   printf '%s\n' '{"decision":"passthrough"}'

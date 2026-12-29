@@ -20,13 +20,22 @@ public final class AgentQueueManager: ObservableObject {
         let toolName: String
     }
 
+    private static let maxPendingRequests = 100
+    private static let maxSessionAllowRules = 200
+
     private let appState: AppState
     private let settingsStore: SettingsStore
     private let hookServer: LocalHookServer
 
     private var sessionAllowRules: Set<AllowRule> = []
+    private var sessionAllowRuleOrder: [AllowRule] = []
     private var pendingContinuations: [String: CheckedContinuation<AgentDecision, Never>] = [:]
+    private var continuationTokens: [String: UUID] = [:]
     private var resolvedEarlyDecisions: [String: AgentDecision] = [:]
+
+    private var handlersBindingTask: Task<Void, Never>?
+    private var serverLifecycleTask: Task<Void, Never>?
+    private var lifecycleGeneration: UInt64 = 0
 
     public init(
         appState: AppState,
@@ -94,35 +103,35 @@ public final class AgentQueueManager: ObservableObject {
 
     public func clearSessionAllowRules() {
         sessionAllowRules.removeAll()
+        sessionAllowRuleOrder.removeAll()
+    }
+
+    private func normalizedAllowRule(for request: AgentRequest) -> AllowRule? {
+        guard request.interactionType == .toolPermission else { return nil }
+        let sessionId = request.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let toolName = request.toolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !sessionId.isEmpty, !toolName.isEmpty else { return nil }
+        return AllowRule(agent: request.agent, sessionId: sessionId, toolName: toolName)
     }
 
     private func isAllowedBySessionRule(_ request: AgentRequest) -> Bool {
-        guard request.interactionType == .toolPermission else { return false }
-        let sessionId = normalizedSessionId(request.sessionId)
-        let toolName = normalizedToolName(request.toolName)
-
-        let exactRule = AllowRule(agent: request.agent, sessionId: sessionId, toolName: toolName)
-        let wildcardRule = AllowRule(agent: request.agent, sessionId: sessionId, toolName: "*")
-        return sessionAllowRules.contains(exactRule) || sessionAllowRules.contains(wildcardRule)
+        guard let rule = normalizedAllowRule(for: request) else { return false }
+        return sessionAllowRules.contains(rule)
     }
 
-    private func recordSessionAllowRule(for request: AgentRequest) {
-        let rule = AllowRule(
-            agent: request.agent,
-            sessionId: normalizedSessionId(request.sessionId),
-            toolName: normalizedToolName(request.toolName)
-        )
+    @discardableResult
+    private func recordSessionAllowRule(for request: AgentRequest) -> Bool {
+        guard let rule = normalizedAllowRule(for: request) else { return false }
+        if sessionAllowRules.contains(rule) {
+            return true
+        }
+        while sessionAllowRules.count >= Self.maxSessionAllowRules, !sessionAllowRuleOrder.isEmpty {
+            let evicted = sessionAllowRuleOrder.removeFirst()
+            sessionAllowRules.remove(evicted)
+        }
         sessionAllowRules.insert(rule)
-    }
-
-    private func normalizedSessionId(_ sessionId: String?) -> String {
-        let trimmed = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? "default" : trimmed
-    }
-
-    private func normalizedToolName(_ toolName: String?) -> String {
-        let trimmed = toolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? "*" : trimmed
+        sessionAllowRuleOrder.append(rule)
+        return true
     }
 
     // MARK: - Incoming Request Handling
@@ -149,14 +158,30 @@ public final class AgentQueueManager: ObservableObject {
             )
         }
 
-        // Replace any duplicate request ID safely.
-        if let existingIndex = pendingRequests.firstIndex(where: { $0.id == request.id }) {
+        let requestId = request.id
+        let agent = request.agent
+
+        // Supersede any existing duplicate request ID safely before inserting the new one.
+        if let existingIndex = pendingRequests.firstIndex(where: { $0.id == requestId }) {
             pendingRequests.remove(at: existingIndex)
         }
+        if let previousContinuation = pendingContinuations.removeValue(forKey: requestId) {
+            continuationTokens.removeValue(forKey: requestId)
+            previousContinuation.resume(returning: AgentDecision(
+                requestId: requestId,
+                agent: agent,
+                decision: .passthrough,
+                note: "Superseded by duplicate request"
+            ))
+        }
+        resolvedEarlyDecisions.removeValue(forKey: requestId)
+
+        // Cap queue growth: evict oldest non-blocking notification first.
+        evictIfNeededForNewRequest()
 
         pendingRequests.append(request)
         if selectedRequestId == nil || activeRequest == nil {
-            selectedRequestId = request.id
+            selectedRequestId = requestId
         }
         appState.pendingAgentCount = pendingRequests.count
 
@@ -188,19 +213,30 @@ public final class AgentQueueManager: ObservableObject {
 
         guard request.blocking else {
             return AgentDecision(
-                requestId: request.id,
-                agent: request.agent,
+                requestId: requestId,
+                agent: agent,
                 decision: .passthrough,
                 note: "Queued non-blocking notification"
             )
         }
 
-        let requestId = request.id
-        let agent = request.agent
+        let registrationToken = UUID()
+        continuationTokens[requestId] = registrationToken
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                // If superseded before attaching continuation, resume immediately without touching the replacement.
+                guard continuationTokens[requestId] == registrationToken else {
+                    continuation.resume(returning: AgentDecision(
+                        requestId: requestId,
+                        agent: agent,
+                        decision: .passthrough,
+                        note: "Superseded by duplicate request"
+                    ))
+                    return
+                }
                 if let earlyDecision = resolvedEarlyDecisions.removeValue(forKey: requestId) {
+                    continuationTokens.removeValue(forKey: requestId)
                     continuation.resume(returning: earlyDecision)
                     return
                 }
@@ -208,12 +244,35 @@ public final class AgentQueueManager: ObservableObject {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.cancelPendingRequest(id: requestId, agent: agent)
+                self?.cancelPendingRequest(id: requestId, agent: agent, token: registrationToken)
             }
         }
     }
 
-    private func cancelPendingRequest(id: String, agent: AgentKind) {
+    private func evictIfNeededForNewRequest() {
+        while pendingRequests.count >= Self.maxPendingRequests {
+            let evictIndex = pendingRequests.firstIndex(where: { !$0.blocking }) ?? 0
+            let evicted = pendingRequests[evictIndex]
+            let evictedId = evicted.id
+            let continuation = pendingContinuations.removeValue(forKey: evictedId)
+            continuationTokens.removeValue(forKey: evictedId)
+            resolvedEarlyDecisions.removeValue(forKey: evictedId)
+            _ = removePendingRequest(id: evictedId)
+            let decision = AgentDecision(
+                requestId: evictedId,
+                agent: evicted.agent,
+                decision: .passthrough,
+                note: "Evicted because pending queue reached capacity"
+            )
+            continuation?.resume(returning: decision)
+            broadcastRequestResolved(decision)
+        }
+    }
+
+    private func cancelPendingRequest(id: String, agent: AgentKind, token: UUID) {
+        // Ignore stale cancellation from a superseded or already-resolved registration.
+        guard continuationTokens[id] == token else { return }
+
         let timeoutDecision = AgentDecision(
             requestId: id,
             agent: agent,
@@ -222,23 +281,64 @@ public final class AgentQueueManager: ObservableObject {
         )
 
         if let continuation = pendingContinuations.removeValue(forKey: id) {
-            pendingRequests.removeAll { $0.id == id }
-            ensureValidSelection()
-            appState.pendingAgentCount = pendingRequests.count
-            if pendingRequests.isEmpty && appState.compactAlert?.targetTab == .agents {
-                appState.dismissCompactAlert()
-            }
+            continuationTokens.removeValue(forKey: id)
+            _ = removePendingRequest(id: id)
             broadcastRequestResolved(timeoutDecision)
             continuation.resume(returning: timeoutDecision)
-        } else if let index = pendingRequests.firstIndex(where: { $0.id == id }) {
-            let existing = pendingRequests[index]
-            if existing.blocking {
-                resolvedEarlyDecisions[id] = timeoutDecision
-                pendingRequests.remove(at: index)
-                ensureValidSelection()
-                appState.pendingAgentCount = pendingRequests.count
-                broadcastRequestResolved(timeoutDecision)
-            }
+        } else {
+            resolvedEarlyDecisions[id] = timeoutDecision
+            _ = removePendingRequest(id: id)
+            broadcastRequestResolved(timeoutDecision)
+        }
+    }
+
+    @discardableResult
+    private func removePendingRequest(id: String) -> AgentRequest? {
+        let wasSelected = (selectedRequestId == id)
+        var removed: AgentRequest?
+        if let index = pendingRequests.firstIndex(where: { $0.id == id }) {
+            removed = pendingRequests.remove(at: index)
+        }
+
+        ensureValidSelection()
+        appState.pendingAgentCount = pendingRequests.count
+
+        if wasSelected && appState.selectedTab == .agents {
+            appState.isTextInputActive = false
+        }
+
+        if pendingRequests.isEmpty && appState.compactAlert?.targetTab == .agents {
+            appState.dismissCompactAlert()
+        } else if let currentAlert = appState.compactAlert, currentAlert.targetTab == .agents {
+            appState.compactAlert = CompactAlert(
+                id: currentAlert.id,
+                sourceIcon: currentAlert.sourceIcon,
+                accentHex: currentAlert.accentHex,
+                title: currentAlert.title,
+                subtitle: currentAlert.subtitle,
+                badgeCount: pendingRequests.count,
+                targetTab: currentAlert.targetTab,
+                createdAt: currentAlert.createdAt
+            )
+        }
+
+        return removed
+    }
+
+    private func resumeAllPendingContinuationsAsPassthrough() {
+        let continuations = pendingContinuations
+        pendingContinuations.removeAll()
+        continuationTokens.removeAll()
+        resolvedEarlyDecisions.removeAll()
+
+        for (requestId, continuation) in continuations {
+            let agent = pendingRequests.first(where: { $0.id == requestId })?.agent ?? .claudeCode
+            continuation.resume(returning: AgentDecision(
+                requestId: requestId,
+                agent: agent,
+                decision: .passthrough,
+                note: "Hook server stopped"
+            ))
         }
     }
 
@@ -265,13 +365,13 @@ public final class AgentQueueManager: ObservableObject {
     }
 
     public func alwaysAllow(_ request: AgentRequest) {
-        recordSessionAllowRule(for: request)
+        let recorded = recordSessionAllowRule(for: request)
         let decision = AgentDecision(
             requestId: request.id,
             agent: request.agent,
-            decision: .alwaysAllow,
-            note: "Always allowed for this session",
-            alwaysAllowSession: true
+            decision: recorded ? .alwaysAllow : .approve,
+            note: recorded ? "Always allowed for this session" : "Approved once (missing session or tool name)",
+            alwaysAllowSession: recorded
         )
         _ = resolve(decision)
     }
@@ -322,33 +422,36 @@ public final class AgentQueueManager: ObservableObject {
 
     @discardableResult
     public func resolve(_ decision: AgentDecision) -> Bool {
-        let requestIndex = pendingRequests.firstIndex(where: { $0.id == decision.requestId })
-        let continuation = pendingContinuations.removeValue(forKey: decision.requestId)
+        if let requestIndex = pendingRequests.firstIndex(where: { $0.id == decision.requestId }) {
+            let matchedRequest = pendingRequests[requestIndex]
+            guard decision.agent == matchedRequest.agent else {
+                return false
+            }
 
-        guard requestIndex != nil || continuation != nil else {
-            return false
-        }
+            let continuation = pendingContinuations.removeValue(forKey: decision.requestId)
+            continuationTokens.removeValue(forKey: decision.requestId)
+            resolvedEarlyDecisions.removeValue(forKey: decision.requestId)
+            _ = removePendingRequest(id: decision.requestId)
 
-        if let index = requestIndex {
-            let matchedRequest = pendingRequests.remove(at: index)
             if decision.decision == .alwaysAllow || decision.alwaysAllowSession {
                 recordSessionAllowRule(for: matchedRequest)
             }
+
+            continuation?.resume(returning: decision)
+            broadcastRequestResolved(decision)
+            return true
         }
 
-        ensureValidSelection()
-        appState.pendingAgentCount = pendingRequests.count
-        if appState.selectedTab == .agents {
-            appState.isTextInputActive = false
+        if let continuation = pendingContinuations.removeValue(forKey: decision.requestId) {
+            continuationTokens.removeValue(forKey: decision.requestId)
+            resolvedEarlyDecisions.removeValue(forKey: decision.requestId)
+            _ = removePendingRequest(id: decision.requestId)
+            continuation.resume(returning: decision)
+            broadcastRequestResolved(decision)
+            return true
         }
 
-        if pendingRequests.isEmpty && appState.compactAlert?.targetTab == .agents {
-            appState.dismissCompactAlert()
-        }
-
-        continuation?.resume(returning: decision)
-        broadcastRequestResolved(decision)
-        return true
+        return false
     }
 
     // MARK: - Server Wiring & Lifecycle
@@ -357,7 +460,9 @@ public final class AgentQueueManager: ObservableObject {
         onYTMusicUpdate: (@Sendable (YTMusicBridgePayload) async -> [String])? = nil,
         onYTMusicWaitCommand: (@Sendable () async -> [String])? = nil
     ) {
-        Task { [weak self] in
+        let previousBind = handlersBindingTask
+        handlersBindingTask = Task { @MainActor [weak self] in
+            await previousBind?.value
             guard let self = self else { return }
             await self.hookServer.setStatusHandler { [weak self] running, port in
                 Task { @MainActor [weak self] in
@@ -393,16 +498,18 @@ public final class AgentQueueManager: ObservableObject {
     }
 
     public func startServer() {
-        let port = validatedPort()
+        let port = UInt16(validatedPort())
         let token = settingsStore.settings.hookBearerToken
         lastServerError = nil
 
-        Task { [weak self] in
-            guard let self = self else { return }
+        enqueueServerLifecycle { [weak self] generation in
+            guard let self = self, self.lifecycleGeneration == generation else { return }
             do {
                 try await self.hookServer.start(port: port, bearerToken: token)
+                guard self.lifecycleGeneration == generation else { return }
                 self.lastServerError = nil
             } catch {
+                guard self.shouldReportServerError(error, generation: generation) else { return }
                 self.lastServerError = error.localizedDescription
                 self.serverIsRunning = false
                 self.serverBoundPort = 0
@@ -411,27 +518,68 @@ public final class AgentQueueManager: ObservableObject {
     }
 
     public func stopServer() {
-        Task { [weak self] in
-            await self?.hookServer.stop()
+        resumeAllPendingContinuationsAsPassthrough()
+
+        enqueueServerLifecycle { [weak self] generation in
+            guard let self = self else { return }
+            await self.hookServer.stop()
+            guard self.lifecycleGeneration == generation else { return }
+            self.lastServerError = nil
         }
     }
 
     public func restartServer() {
-        let port = validatedPort()
+        let port = UInt16(validatedPort())
         let token = settingsStore.settings.hookBearerToken
         lastServerError = nil
 
-        Task { [weak self] in
-            guard let self = self else { return }
+        enqueueServerLifecycle { [weak self] generation in
+            guard let self = self, self.lifecycleGeneration == generation else { return }
             do {
                 try await self.hookServer.restart(port: port, bearerToken: token)
+                guard self.lifecycleGeneration == generation else { return }
                 self.lastServerError = nil
             } catch {
+                guard self.shouldReportServerError(error, generation: generation) else { return }
                 self.lastServerError = error.localizedDescription
                 self.serverIsRunning = false
                 self.serverBoundPort = 0
             }
         }
+    }
+
+    public func shutdown() {
+        stopServer()
+    }
+
+    private func enqueueServerLifecycle(
+        _ action: @escaping @MainActor (UInt64) async -> Void
+    ) {
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        let bindTask = handlersBindingTask
+        let previousTask = serverLifecycleTask
+        previousTask?.cancel()
+
+        serverLifecycleTask = Task { @MainActor [weak self] in
+            await bindTask?.value
+            await previousTask?.value
+            guard self != nil else { return }
+            await action(generation)
+        }
+    }
+
+    private func shouldReportServerError(_ error: Error, generation: UInt64) -> Bool {
+        if lifecycleGeneration != generation {
+            return false
+        }
+        if error is CancellationError {
+            return false
+        }
+        if case LocalHookServerError.cancelled = error {
+            return false
+        }
+        return true
     }
 
     // MARK: - Local Test Ping
@@ -495,6 +643,14 @@ public final class AgentQueueManager: ObservableObject {
 
     // MARK: - Helpers
 
+    public func validatedPort() -> Int {
+        let configured = settingsStore.settings.hookServerPort
+        if (1024...65535).contains(configured) {
+            return configured
+        }
+        return 7842
+    }
+
     private func ensureValidSelection() {
         let list = filteredRequests
         if list.isEmpty {
@@ -506,14 +662,6 @@ public final class AgentQueueManager: ObservableObject {
             return
         }
         selectedRequestId = list.first?.id
-    }
-
-    private func validatedPort() -> UInt16 {
-        let configured = settingsStore.settings.hookServerPort
-        if (1...65535).contains(configured) {
-            return UInt16(configured)
-        }
-        return 7842
     }
 
     private func broadcastRequestAdded(_ request: AgentRequest) {

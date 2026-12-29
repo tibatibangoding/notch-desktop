@@ -26,12 +26,27 @@ public struct AgentsHubView: View {
     }
 
     public var body: some View {
+        let pending = queueManager.pendingRequests
+        let filtered = queueManager.selectedAgentFilter.map { filter in
+            pending.filter { $0.agent == filter }
+        } ?? pending
+        let agentCounts = computeAgentCounts(from: pending)
+        let activeRequest = resolveActiveRequest(in: filtered)
+        let activeIndex = activeRequest.flatMap { active in
+            filtered.firstIndex(where: { $0.id == active.id })
+        }
+
         VStack(spacing: 8) {
-            if !queueManager.pendingRequests.isEmpty {
-                filterQueueBar
+            if !pending.isEmpty {
+                filterQueueBar(
+                    totalCount: pending.count,
+                    agentCounts: agentCounts,
+                    filteredCount: filtered.count,
+                    activeIndex: activeIndex
+                )
             }
 
-            if let request = queueManager.activeRequest {
+            if let request = activeRequest {
                 requestCard(for: request)
             } else {
                 emptyStateView
@@ -47,19 +62,42 @@ public struct AgentsHubView: View {
             resetInlineInputs()
         }
         .onDisappear {
-            resetInlineInputs()
+            let hadActiveInput = isEditingChangeNote || focusedField != nil
+            resetInlineInputs(clearTextInputActive: hadActiveInput)
         }
+    }
+
+    private func computeAgentCounts(from requests: [AgentRequest]) -> [AgentKind: Int] {
+        var counts: [AgentKind: Int] = [:]
+        for request in requests {
+            counts[request.agent, default: 0] += 1
+        }
+        return counts
+    }
+
+    private func resolveActiveRequest(in filtered: [AgentRequest]) -> AgentRequest? {
+        guard !filtered.isEmpty else { return nil }
+        if let selectedId = queueManager.selectedRequestId,
+           let matched = filtered.first(where: { $0.id == selectedId }) {
+            return matched
+        }
+        return filtered.first
     }
 
     // MARK: - Top Filter & Queue Bar
 
-    private var filterQueueBar: some View {
+    private func filterQueueBar(
+        totalCount: Int,
+        agentCounts: [AgentKind: Int],
+        filteredCount: Int,
+        activeIndex: Int?
+    ) -> some View {
         HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     filterChip(
                         title: "All",
-                        count: queueManager.pendingRequests.count,
+                        count: totalCount,
                         accentHex: nil,
                         isSelected: queueManager.selectedAgentFilter == nil
                     ) {
@@ -69,7 +107,7 @@ public struct AgentsHubView: View {
                     }
 
                     ForEach(AgentKind.allCases) { agent in
-                        let count = queueManager.pendingCount(for: agent)
+                        let count = agentCounts[agent] ?? 0
                         if count > 0 {
                             filterChip(
                                 title: shortName(for: agent),
@@ -86,8 +124,7 @@ public struct AgentsHubView: View {
                 }
             }
 
-            if queueManager.filteredRequests.count > 1,
-               let index = queueManager.activeIndexInFiltered {
+            if filteredCount > 1, let index = activeIndex {
                 HStack(spacing: 4) {
                     navButton(systemName: "chevron.left") {
                         withAnimation(NotchTheme.springAnimation) {
@@ -95,7 +132,7 @@ public struct AgentsHubView: View {
                         }
                     }
 
-                    Text("\(index + 1)/\(queueManager.filteredRequests.count)")
+                    Text("\(index + 1)/\(filteredCount)")
                         .font(NotchTheme.monoFont)
                         .foregroundColor(NotchTheme.secondaryText)
                         .frame(minWidth: 28)
@@ -287,13 +324,17 @@ public struct AgentsHubView: View {
                     queueManager.deny(request)
                 }
 
-                actionButton(
-                    title: "Always Allow (Session)",
-                    icon: "checkmark.shield",
-                    tint: NotchTheme.secondaryText,
-                    style: .secondary
-                ) {
-                    queueManager.alwaysAllow(request)
+                let hasToolName = !(request.toolName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let hasSessionId = !(request.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if hasToolName && hasSessionId {
+                    actionButton(
+                        title: "Always Allow (Session)",
+                        icon: "checkmark.shield",
+                        tint: NotchTheme.secondaryText,
+                        style: .secondary
+                    ) {
+                        queueManager.alwaysAllow(request)
+                    }
                 }
 
                 Spacer(minLength: 0)
@@ -415,7 +456,9 @@ public struct AgentsHubView: View {
                     ) {
                         isEditingChangeNote = true
                         appState.isTextInputActive = true
-                        focusedField = .changeNote
+                        Task { @MainActor in
+                            focusedField = .changeNote
+                        }
                     }
 
                     actionButton(
@@ -443,7 +486,9 @@ public struct AgentsHubView: View {
     // MARK: - Question
 
     private func questionBody(for request: AgentRequest) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let trimmedAnswer = questionAnswerText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 7) {
             ScrollView(.vertical, showsIndicators: true) {
                 Text(request.question ?? request.title)
                     .font(NotchTheme.bodyFont)
@@ -456,7 +501,7 @@ public struct AgentsHubView: View {
             if !request.options.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        ForEach(request.options, id: \.self) { option in
+                        ForEach(Array(request.options.enumerated()), id: \.offset) { _, option in
                             Button {
                                 resetInlineInputs()
                                 queueManager.answerQuestion(request, option: option, text: nil)
@@ -512,8 +557,27 @@ public struct AgentsHubView: View {
                 ) {
                     submitQuestionAnswer(for: request)
                 }
-                .disabled(questionAnswerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .opacity(questionAnswerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1.0)
+                .disabled(trimmedAnswer.isEmpty)
+                .opacity(trimmedAnswer.isEmpty ? 0.5 : 1.0)
+
+                if !request.blocking && request.options.isEmpty {
+                    actionButton(
+                        title: "Dismiss",
+                        icon: "xmark",
+                        tint: NotchTheme.secondaryText,
+                        style: .secondary
+                    ) {
+                        resetInlineInputs()
+                        _ = queueManager.resolve(
+                            AgentDecision(
+                                requestId: request.id,
+                                agent: request.agent,
+                                decision: .passthrough,
+                                note: "Dismissed"
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -656,11 +720,13 @@ public struct AgentsHubView: View {
         }
     }
 
-    private func resetInlineInputs() {
+    private func resetInlineInputs(clearTextInputActive: Bool = true) {
         isEditingChangeNote = false
         changeNoteText = ""
         questionAnswerText = ""
         focusedField = nil
-        appState.isTextInputActive = false
+        if clearTextInputActive {
+            appState.isTextInputActive = false
+        }
     }
 }
