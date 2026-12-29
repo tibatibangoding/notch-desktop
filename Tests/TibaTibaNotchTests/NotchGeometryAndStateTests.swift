@@ -390,4 +390,102 @@ final class NotchGeometryAndStateTests: XCTestCase {
         XCTAssertFalse(NotchWindowController.shouldAutoExpandOnHover(for: .expandedDiscord))
         XCTAssertFalse(NotchWindowController.shouldAutoExpandOnHover(for: .dropZone))
     }
+
+    @MainActor
+    func testAppStateTimedCompactAlertReschedulesAfterExpandAndCollapse() async throws {
+        let state = AppState()
+        let alert = CompactAlert(
+            sourceIcon: "sparkles",
+            accentHex: "#D97757",
+            title: "Timed Alert",
+            subtitle: "Check reschedule",
+            badgeCount: 1,
+            targetTab: .agents
+        )
+
+        state.showCompactAlert(alert, autoDismissAfter: 0.12)
+        XCTAssertEqual(state.notchState, .compactPill)
+        XCTAssertEqual(state.compactAlert, alert)
+
+        // Expand pauses the timer so the alert survives past the initial duration while open.
+        state.expand(to: .agents)
+        XCTAssertEqual(state.notchState, .expandedStandard)
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(state.compactAlert, alert)
+
+        // Collapse returns to compactPill and reschedules auto-dismiss so it never gets stuck.
+        state.collapse()
+        XCTAssertEqual(state.notchState, .compactPill)
+        XCTAssertEqual(state.compactAlert, alert)
+
+        let deadline = CFAbsoluteTimeGetCurrent() + 1.0
+        while state.compactAlert != nil && CFAbsoluteTimeGetCurrent() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertNil(state.compactAlert)
+        XCTAssertEqual(state.notchState, .idle)
+    }
+
+    // MARK: - UpdateCheckerService
+
+    func testUpdateCheckerCompareVersionsPreReleaseAndGarbage() {
+        XCTAssertEqual(UpdateCheckerService.compareVersions("1.0.0", "1.0.0-beta.1"), .orderedDescending)
+        XCTAssertEqual(UpdateCheckerService.compareVersions("1.0.0-beta.1", "1.0.0"), .orderedAscending)
+        XCTAssertEqual(UpdateCheckerService.compareVersions("1.1.0-beta.1", "1.0.0"), .orderedDescending)
+        XCTAssertEqual(UpdateCheckerService.compareVersions("1.0.0-beta.2", "1.0.0-beta.1"), .orderedDescending)
+        XCTAssertEqual(UpdateCheckerService.compareVersions("1.0.0-beta.10", "1.0.0-beta.2"), .orderedDescending)
+        XCTAssertEqual(UpdateCheckerService.compareVersions("v1.2.3", "1.2.3"), .orderedSame)
+        // Non-numeric garbage core segments are rejected instead of coerced to 0.
+        XCTAssertEqual(UpdateCheckerService.compareVersions("1.2.abc", "1.2.0"), .orderedSame)
+        XCTAssertEqual(UpdateCheckerService.compareVersions("not-a-version", "0.0.1"), .orderedSame)
+    }
+
+    func testUpdateCheckerParseLatestItemSelectsHighestCompatibleRelease() throws {
+        let appcast = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+          <channel>
+            <item>
+              <title>Future macOS 13 Release</title>
+              <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+              <enclosure url="https://example.com/app-2.0.0.zip" sparkle:shortVersionString="2.0.0" sparkle:version="200" />
+            </item>
+            <item>
+              <title>Build Number Only</title>
+              <enclosure url="https://example.com/app-999.zip" sparkle:version="999" />
+            </item>
+            <item>
+              <title>Compatible Older Release</title>
+              <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
+              <enclosure url="https://example.com/app-1.2.0.zip" sparkle:shortVersionString="1.2.0" sparkle:version="120" />
+            </item>
+            <item>
+              <title>Compatible Highest Release</title>
+              <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
+              <enclosure url="https://example.com/app-1.5.0.zip" sparkle:shortVersionString="1.5.0" sparkle:version="150" />
+            </item>
+          </channel>
+        </rss>
+        """
+        let data = try XCTUnwrap(appcast.data(using: .utf8))
+
+        let monteryHost = OperatingSystemVersion(majorVersion: 12, minorVersion: 0, patchVersion: 0)
+        let monteryPick = try XCTUnwrap(UpdateCheckerService.parseLatestItem(from: data, hostOSVersion: monteryHost))
+        XCTAssertEqual(monteryPick.version, "1.5.0")
+        XCTAssertEqual(monteryPick.title, "Compatible Highest Release")
+
+        let venturaHost = OperatingSystemVersion(majorVersion: 13, minorVersion: 0, patchVersion: 0)
+        let venturaPick = try XCTUnwrap(UpdateCheckerService.parseLatestItem(from: data, hostOSVersion: venturaHost))
+        XCTAssertEqual(venturaPick.version, "2.0.0")
+        XCTAssertEqual(venturaPick.title, "Future macOS 13 Release")
+    }
+
+    func testUpdateCheckerValidatedWebURLRules() {
+        XCTAssertNotNil(UpdateCheckerService.validatedWebURL(from: "https://example.com/release.zip"))
+        XCTAssertNotNil(UpdateCheckerService.validatedWebURL(from: "http://127.0.0.1:8080/appcast.xml"))
+        XCTAssertNotNil(UpdateCheckerService.validatedWebURL(from: "http://localhost:3000/appcast.xml"))
+        XCTAssertNil(UpdateCheckerService.validatedWebURL(from: "http://example.com/release.zip"))
+        XCTAssertNil(UpdateCheckerService.validatedWebURL(from: "file:///tmp/release.zip"))
+        XCTAssertNil(UpdateCheckerService.validatedWebURL(from: "https://"))
+    }
 }

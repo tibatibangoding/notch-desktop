@@ -243,4 +243,53 @@ final class SettingsStoreTests: XCTestCase {
         let parsed = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
         XCTAssertNotNil(parsed?["hooks"] as? [String: Any], "Expected top-level 'hooks' object in claude-code-hook.json")
     }
+
+    func testSettingsStoreDebounceAndFlush() async throws {
+        let suite = try XCTUnwrap(suiteName)
+        try await Self.verifySettingsStoreDebounceAndFlush(suiteName: suite)
+    }
+
+    @MainActor
+    private static func verifySettingsStoreDebounceAndFlush(suiteName: String) throws {
+        final class RecordingDefaults: UserDefaults {
+            private let targetKey: String
+            var setCallCount = 0
+
+            init?(suiteName suitename: String?, targetKey: String) {
+                self.targetKey = targetKey
+                super.init(suiteName: suitename)
+            }
+
+            override func set(_ value: Any?, forKey defaultName: String) {
+                if defaultName == targetKey {
+                    setCallCount += 1
+                }
+                super.set(value, forKey: defaultName)
+            }
+        }
+
+        let recording = try XCTUnwrap(RecordingDefaults(suiteName: suiteName, targetKey: SettingsStore.storageKey))
+        let store = SettingsStore(userDefaults: recording, debounceInterval: 1.0)
+
+        // Assigning the identical value must skip persisting.
+        let currentDelay = store.settings.hoverDelayMs
+        store.settings.hoverDelayMs = currentDelay
+        store.flush()
+        XCTAssertEqual(recording.setCallCount, 0)
+
+        // Rapid edits are debounced and not written immediately until flush().
+        store.settings.hoverDelayMs = 240
+        store.settings.hoverDelayMs = 360
+        XCTAssertEqual(recording.setCallCount, 0)
+
+        store.flush()
+        XCTAssertEqual(recording.setCallCount, 1)
+
+        // Flushing again when clean must be a no-op.
+        store.flush()
+        XCTAssertEqual(recording.setCallCount, 1)
+
+        let reloaded = SettingsStore(userDefaults: recording, debounceInterval: 0)
+        XCTAssertEqual(reloaded.settings.hoverDelayMs, 360)
+    }
 }

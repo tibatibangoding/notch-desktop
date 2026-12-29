@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import XCTest
 @testable import TibaTibaNotch
 
@@ -702,6 +703,391 @@ final class LocalHookServerAndAgentsTests: XCTestCase {
             XCTAssertFalse(snippet.isEmpty, "Config snippet should not be empty for \(agent.rawValue)")
             XCTAssertTrue(snippet.contains(String(port)), "Snippet should include port for \(agent.rawValue)")
             XCTAssertTrue(snippet.contains(token), "Snippet should include bearer token for \(agent.rawValue)")
+        }
+    }
+
+    // MARK: - Wave 4 Security, Protocol & Reliability Tests
+
+    private func sendRawTCP(port: UInt16, payload: String, timeoutSeconds: TimeInterval = 5.0) async throws -> String {
+        let nwPort = try XCTUnwrap(NWEndpoint.Port(rawValue: port))
+        let connection = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+        let queue = DispatchQueue(label: "test.raw.tcp.\(UUID().uuidString)")
+        defer { connection.cancel() }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            final class Once: @unchecked Sendable {
+                private let lock = NSLock()
+                private var done = false
+                func claim() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if done { return false }
+                    done = true
+                    return true
+                }
+            }
+            let once = Once()
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if once.claim() { continuation.resume() }
+                case .failed(let error):
+                    if once.claim() { continuation.resume(throwing: error) }
+                case .cancelled:
+                    if once.claim() { continuation.resume(throwing: CancellationError()) }
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: Data(payload.utf8), completion: .contentProcessed { error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            })
+        }
+
+        var responseData = Data()
+        let deadline = CFAbsoluteTimeGetCurrent() + timeoutSeconds
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            let (chunk, isComplete) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, Bool), Error>) in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, complete, error in
+                    if let error = error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: (data ?? Data(), complete))
+                    }
+                }
+            }
+            responseData.append(chunk)
+            if isComplete || responseData.count > 0 && chunk.isEmpty {
+                break
+            }
+            if let text = String(data: responseData, encoding: .utf8),
+               let sepRange = text.range(of: "\r\n\r\n") {
+                let headerText = String(text[..<sepRange.lowerBound])
+                if headerText.lowercased().contains("content-length:") {
+                    let bodyBytes = responseData.count - text[..<sepRange.upperBound].utf8.count
+                    let clLine = headerText.components(separatedBy: "\r\n")
+                        .first { $0.lowercased().hasPrefix("content-length:") }
+                    if let clLine = clLine,
+                       let expected = Int(clLine.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)),
+                       bodyBytes >= expected {
+                        break
+                    }
+                }
+            }
+        }
+        return String(decoding: responseData, as: UTF8.self)
+    }
+
+    func testOriginAndHostProtectionsRejectWith403() async throws {
+        // Origin header rejected with 403 on /api/v1/hooks/pending
+        var pendingReq = URLRequest(url: makeURL(path: "/api/v1/hooks/pending"))
+        pendingReq.setValue("https://evil.example", forHTTPHeaderField: "Origin")
+        let (_, pendingResp) = try await urlSession.data(for: pendingReq)
+        XCTAssertEqual((pendingResp as? HTTPURLResponse)?.statusCode, 403)
+
+        // Origin header rejected with 403 on /api/v1/hooks/request
+        var postReq = URLRequest(url: makeURL(path: "/api/v1/hooks/request"))
+        postReq.httpMethod = "POST"
+        postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        postReq.setValue("https://evil.example", forHTTPHeaderField: "Origin")
+        postReq.httpBody = try Self.makeISO8601Encoder().encode(
+            makeDTO(agent: .claudeCode, interactionType: .toolPermission, blocking: false)
+        )
+        let (_, postResp) = try await urlSession.data(for: postReq)
+        XCTAssertEqual((postResp as? HTTPURLResponse)?.statusCode, 403)
+
+        // Origin header rejected with 403 on /ws
+        var wsReq = URLRequest(url: makeURL(path: "/ws"))
+        wsReq.setValue("https://evil.example", forHTTPHeaderField: "Origin")
+        wsReq.setValue("websocket", forHTTPHeaderField: "Upgrade")
+        wsReq.setValue("Upgrade", forHTTPHeaderField: "Connection")
+        wsReq.setValue("dGhlIHNhbXBsZSBub25jZQ==", forHTTPHeaderField: "Sec-WebSocket-Key")
+        wsReq.setValue("13", forHTTPHeaderField: "Sec-WebSocket-Version")
+        let (_, wsResp) = try await urlSession.data(for: wsReq)
+        XCTAssertEqual((wsResp as? HTTPURLResponse)?.statusCode, 403)
+
+        // Disallowed Host header rejected with 403 via raw TCP socket
+        let rawRequest = [
+            "GET /health HTTP/1.1",
+            "Host: evil.example:7842",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        let rawResponse = try await sendRawTCP(port: boundPort, payload: rawRequest)
+        XCTAssertTrue(
+            rawResponse.hasPrefix("HTTP/1.1 403 Forbidden"),
+            "Expected 403 for disallowed Host header, got: \(rawResponse)"
+        )
+    }
+
+    func testExpect100ContinueAndInvalidContentLength() async throws {
+        // 1) Expect: 100-continue with header sent first, then body after receiving 100 Continue
+        let bodyDict: [String: Any] = [
+            "id": "expect-100-\(UUID().uuidString)",
+            "agent": AgentKind.claudeCode.rawValue,
+            "interactionType": AgentInteractionType.question.rawValue,
+            "question": "Continue?",
+            "blocking": false
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyDict)
+        let bodyString = String(decoding: bodyData, as: UTF8.self)
+
+        let nwPort = try XCTUnwrap(NWEndpoint.Port(rawValue: boundPort))
+        let connection = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+        let queue = DispatchQueue(label: "test.expect100.\(UUID().uuidString)")
+        defer { connection.cancel() }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.stateUpdateHandler = { state in
+                if case .ready = state {
+                    continuation.resume()
+                } else if case .failed(let error) = state {
+                    continuation.resume(throwing: error)
+                }
+            }
+            connection.start(queue: queue)
+        }
+
+        let headers = [
+            "POST /api/v1/hooks/request HTTP/1.1",
+            "Host: 127.0.0.1:\(boundPort)",
+            "Content-Type: application/json",
+            "Content-Length: \(bodyData.count)",
+            "Expect: 100-continue",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: Data(headers.utf8), completion: .contentProcessed { error in
+                if let error = error { continuation.resume(throwing: error) } else { continuation.resume() }
+            })
+        }
+
+        let interimData = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
+                if let error = error { continuation.resume(throwing: error) } else { continuation.resume(returning: data ?? Data()) }
+            }
+        }
+        let interimText = String(decoding: interimData, as: UTF8.self)
+        XCTAssertTrue(interimText.hasPrefix("HTTP/1.1 100 Continue"), "Expected 100 Continue, got: \(interimText)")
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: Data(bodyString.utf8), completion: .contentProcessed { error in
+                if let error = error { continuation.resume(throwing: error) } else { continuation.resume() }
+            })
+        }
+
+        var finalData = Data()
+        for _ in 0..<4 {
+            let (chunk, complete) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, Bool), Error>) in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, done, error in
+                    if let error = error { continuation.resume(throwing: error) } else { continuation.resume(returning: (data ?? Data(), done)) }
+                }
+            }
+            finalData.append(chunk)
+            if complete || chunk.isEmpty { break }
+        }
+        let finalText = String(decoding: finalData, as: UTF8.self)
+        XCTAssertTrue(finalText.hasPrefix("HTTP/1.1 202 Accepted"), "Expected 202 Accepted after body, got: \(finalText)")
+
+        // 2) Invalid non-numeric Content-Length -> 400
+        let invalidCLRequest = [
+            "POST /api/v1/hooks/request HTTP/1.1",
+            "Host: 127.0.0.1:\(boundPort)",
+            "Content-Type: application/json",
+            "Content-Length: not-a-number",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        let invalidCLResponse = try await sendRawTCP(port: boundPort, payload: invalidCLRequest)
+        XCTAssertTrue(
+            invalidCLResponse.hasPrefix("HTTP/1.1 400 Bad Request"),
+            "Expected 400 for invalid Content-Length, got: \(invalidCLResponse)"
+        )
+
+        // 3) Conflicting duplicate Content-Length -> 400
+        let dupCLRequest = [
+            "POST /api/v1/hooks/request HTTP/1.1",
+            "Host: 127.0.0.1:\(boundPort)",
+            "Content-Type: application/json",
+            "Content-Length: 5",
+            "Content-Length: 10",
+            "Connection: close",
+            "",
+            "hello"
+        ].joined(separator: "\r\n")
+        let dupCLResponse = try await sendRawTCP(port: boundPort, payload: dupCLRequest)
+        XCTAssertTrue(
+            dupCLResponse.hasPrefix("HTTP/1.1 400 Bad Request"),
+            "Expected 400 for conflicting duplicate Content-Length, got: \(dupCLResponse)"
+        )
+    }
+
+    func testDuplicateRequestIDSupersedesFirstContinuationAndResolvesSecond() async throws {
+        let queue = try XCTUnwrap(queueManager)
+        let sharedID = "dup-\(UUID().uuidString)"
+
+        let firstRequest = AgentRequest(
+            id: sharedID,
+            agent: .claudeCode,
+            sessionId: "sess-1",
+            interactionType: .toolPermission,
+            title: "First request",
+            toolName: "Bash",
+            blocking: true
+        )
+        let secondRequest = AgentRequest(
+            id: sharedID,
+            agent: .claudeCode,
+            sessionId: "sess-1",
+            interactionType: .toolPermission,
+            title: "Second request",
+            toolName: "Read",
+            blocking: true
+        )
+
+        let firstTask = Task { @MainActor in
+            await queue.handleIncomingRequest(firstRequest)
+        }
+        _ = await waitForPendingRequest(id: sharedID)
+
+        let secondTask = Task { @MainActor in
+            await queue.handleIncomingRequest(secondRequest)
+        }
+
+        // First continuation must be resumed immediately as superseded (.passthrough).
+        let firstDecision = await firstTask.value
+        XCTAssertEqual(firstDecision.decision, .passthrough)
+
+        // Wait until the replacement is registered, then approve it.
+        let deadline = CFAbsoluteTimeGetCurrent() + 2.0
+        var activeReplacement: AgentRequest?
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            activeReplacement = await MainActor.run {
+                queue.pendingRequests.first(where: { $0.id == sharedID && $0.title == "Second request" })
+            }
+            if activeReplacement != nil { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let replacement = try XCTUnwrap(activeReplacement)
+        await MainActor.run {
+            queue.approve(replacement)
+        }
+
+        let secondDecision = await secondTask.value
+        XCTAssertEqual(secondDecision.decision, .approve)
+        let remaining = await MainActor.run { queue.pendingRequests.count }
+        XCTAssertEqual(remaining, 0)
+    }
+
+    func testAlwaysAllowRefusesWildcardRuleWhenToolOrSessionEmpty() async throws {
+        let queue = try XCTUnwrap(queueManager)
+
+        // Missing toolName
+        let missingToolReq1 = AgentRequest(
+            id: "no-tool-1-\(UUID().uuidString)",
+            agent: .claudeCode,
+            sessionId: "valid-session",
+            interactionType: .toolPermission,
+            title: "No tool 1",
+            toolName: "   ",
+            blocking: true
+        )
+        let t1 = Task { @MainActor in await queue.handleIncomingRequest(missingToolReq1) }
+        let found1 = await waitForPendingRequest(id: missingToolReq1.id)
+        let queued1 = try XCTUnwrap(found1)
+        await MainActor.run { queue.alwaysAllow(queued1) }
+        let d1 = await t1.value
+        XCTAssertEqual(d1.alwaysAllowSession, false)
+
+        // Follow-up request with same session and empty toolName must NOT auto-allow.
+        let missingToolReq2 = AgentRequest(
+            id: "no-tool-2-\(UUID().uuidString)",
+            agent: .claudeCode,
+            sessionId: "valid-session",
+            interactionType: .toolPermission,
+            title: "No tool 2",
+            toolName: "",
+            blocking: true
+        )
+        let t2 = Task { @MainActor in await queue.handleIncomingRequest(missingToolReq2) }
+        let found2 = await waitForPendingRequest(id: missingToolReq2.id)
+        let queued2 = try XCTUnwrap(
+            found2,
+            "Expected request with empty toolName to queue instead of matching wildcard rule"
+        )
+        await MainActor.run { queue.deny(queued2) }
+        let d2 = await t2.value
+        XCTAssertEqual(d2.decision, .deny)
+
+        // Missing sessionId
+        let missingSessionReq1 = AgentRequest(
+            id: "no-session-1-\(UUID().uuidString)",
+            agent: .codex,
+            sessionId: "",
+            interactionType: .toolPermission,
+            title: "No session 1",
+            toolName: "Bash",
+            blocking: true
+        )
+        let t3 = Task { @MainActor in await queue.handleIncomingRequest(missingSessionReq1) }
+        let found3 = await waitForPendingRequest(id: missingSessionReq1.id)
+        let queued3 = try XCTUnwrap(found3)
+        await MainActor.run { queue.alwaysAllow(queued3) }
+        let d3 = await t3.value
+        XCTAssertEqual(d3.alwaysAllowSession, false)
+
+        // Follow-up request with empty sessionId and same toolName must NOT auto-allow.
+        let missingSessionReq2 = AgentRequest(
+            id: "no-session-2-\(UUID().uuidString)",
+            agent: .codex,
+            sessionId: "   ",
+            interactionType: .toolPermission,
+            title: "No session 2",
+            toolName: "Bash",
+            blocking: true
+        )
+        let t4 = Task { @MainActor in await queue.handleIncomingRequest(missingSessionReq2) }
+        let found4 = await waitForPendingRequest(id: missingSessionReq2.id)
+        let queued4 = try XCTUnwrap(
+            found4,
+            "Expected request with empty sessionId to queue instead of matching wildcard rule"
+        )
+        await MainActor.run { queue.deny(queued4) }
+        let d4 = await t4.value
+        XCTAssertEqual(d4.decision, .deny)
+    }
+
+    @MainActor
+    func testHookInstallerJSONSnippetsEscapeSpecialTokenCharacters() throws {
+        let nastyToken = "tok\"en$1'2"
+        let jsonAgents: [AgentKind] = [.claudeCode, .antigravity, .opencode]
+
+        for agent in jsonAgents {
+            let snippet = HookInstallerService.configSnippet(
+                for: agent,
+                port: 7842,
+                bearerToken: nastyToken
+            )
+            let data = try XCTUnwrap(snippet.data(using: .utf8))
+            let parsed = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                "Expected valid JSON for \(agent.rawValue), got:\n\(snippet)"
+            )
+            XCTAssertNotNil(parsed["hooks"] as? [String: Any])
+            XCTAssertTrue(snippet.contains("7842"))
         }
     }
 }

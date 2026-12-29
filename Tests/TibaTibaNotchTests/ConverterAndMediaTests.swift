@@ -144,6 +144,192 @@ final class ConverterAndMediaTests: XCTestCase {
         XCTAssertNotEqual(fallbackResolved, nonExec.path)
     }
 
+    func testBinaryLocatorRejectsDirectoryOverride() throws {
+        BinaryLocator.invalidateCache()
+        let fakeDir = tempDir.appendingPathComponent("zip-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeDir, withIntermediateDirectories: true)
+
+        let resolved = BinaryLocator.locate("zip", customPaths: ["zip": fakeDir.path])
+        XCTAssertNotNil(resolved)
+        XCTAssertNotEqual(resolved, fakeDir.path)
+
+        let missingResolved = BinaryLocator.locate("ttn_dir_only_binary_xyz", customPaths: ["ttn_dir_only_binary_xyz": fakeDir.path])
+        XCTAssertNil(missingResolved)
+    }
+
+    func testArchiveExtractRejectsZipSlipTraversal() async throws {
+        guard let pythonPath = BinaryLocator.locate("python3") else {
+            throw XCTSkip("python3 is not available on this host.")
+        }
+
+        let craftedZip = tempDir.appendingPathComponent("zipslip.zip")
+        let extractDir = tempDir.appendingPathComponent("zipslip-out", isDirectory: true)
+        let escapedTarget = tempDir.appendingPathComponent("escape.txt")
+
+        let script = """
+        import sys, zipfile
+        with zipfile.ZipFile(sys.argv[1], 'w') as zf:
+            zf.writestr('../escape.txt', 'malicious')
+        """
+        let result = try await ConverterProcessRunner.run(
+            executablePath: pythonPath,
+            arguments: ["-c", script, craftedZip.path]
+        )
+        XCTAssertEqual(result.exitCode, 0, "Failed to craft test zip: \(result.stderr)")
+
+        do {
+            _ = try await ArchiveConverterService.extract(
+                archiveURL: craftedZip,
+                outputDirectory: extractDir,
+                sourceFormat: FormatRegistry.zip,
+                customBinaryPaths: [:]
+            )
+            XCTFail("Expected Zip-Slip archive extraction to be rejected")
+        } catch let error as ConverterError {
+            if case .invalidInput = error {
+                // Expected rejection
+            } else {
+                XCTFail("Expected ConverterError.invalidInput for Zip-Slip, got: \(error)")
+            }
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: escapedTarget.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: extractDir.path))
+    }
+
+    func testImageConverterHonorsEXIFOrientation() async throws {
+        let inputJPEG = tempDir.appendingPathComponent("oriented.jpg")
+        let outputPNG = tempDir.appendingPathComponent("oriented-out.png")
+
+        // Create a 20x10 JPEG tagged with EXIF orientation 6 (90° CW -> displayed as 10x20).
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil,
+                width: 20,
+                height: 10,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+              ) else {
+            XCTFail("Failed to create CGContext")
+            return
+        }
+        context.setFillColor(red: 0.1, green: 0.6, blue: 0.8, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: 20, height: 10))
+        let image = try XCTUnwrap(context.makeImage())
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            inputJPEG as CFURL,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ))
+        CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        try await ImageConverterService.convert(
+            inputURL: inputJPEG,
+            outputURL: outputPNG,
+            sourceFormat: FormatRegistry.jpg,
+            targetFormat: FormatRegistry.png,
+            preset: .lossless,
+            customBinaryPaths: [:]
+        )
+
+        let outSource = try XCTUnwrap(CGImageSourceCreateWithURL(outputPNG as CFURL, nil))
+        let outProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(outSource, 0, nil) as? [CFString: Any])
+        let outWidth = outProps[kCGImagePropertyPixelWidth] as? Int
+        let outHeight = outProps[kCGImagePropertyPixelHeight] as? Int
+        XCTAssertEqual(outWidth, 10)
+        XCTAssertEqual(outHeight, 20)
+    }
+
+    func testDocumentConverterSanitizesLinksPreservesUnderscoresAndFormatsJSONBooleans() async throws {
+        // 1. Markdown link safety + underscore preservation
+        let inputMD = tempDir.appendingPathComponent("links.md")
+        let outputHTML = tempDir.appendingPathComponent("links.html")
+        let md = """
+        [bad](javascript:alert(1))
+        [good](https://example.com/a_b_c)
+        """
+        try md.write(to: inputMD, atomically: true, encoding: .utf8)
+
+        try await DocumentConverterService.convert(
+            inputURL: inputMD,
+            outputURL: outputHTML,
+            sourceFormat: FormatRegistry.md,
+            targetFormat: FormatRegistry.html,
+            customBinaryPaths: [:]
+        )
+
+        let html = try String(contentsOf: outputHTML, encoding: .utf8)
+        XCTAssertFalse(html.lowercased().contains("javascript:"))
+        XCTAssertTrue(html.contains("bad"))
+        XCTAssertTrue(html.contains("<a href=\"https://example.com/a_b_c\">good</a>"))
+        XCTAssertFalse(html.contains("a<em>b</em>c"))
+
+        // 2. JSON booleans -> CSV "true" / "false"
+        let inputJSON = tempDir.appendingPathComponent("bools.json")
+        let outputCSV = tempDir.appendingPathComponent("bools.csv")
+        let json = """
+        [
+          {"name": "alpha", "enabled": true, "archived": false, "count": 1}
+        ]
+        """
+        try json.write(to: inputJSON, atomically: true, encoding: .utf8)
+
+        try await DocumentConverterService.convert(
+            inputURL: inputJSON,
+            outputURL: outputCSV,
+            sourceFormat: FormatRegistry.json,
+            targetFormat: FormatRegistry.csv,
+            customBinaryPaths: [:]
+        )
+
+        let csv = try String(contentsOf: outputCSV, encoding: .utf8)
+        XCTAssertTrue(csv.contains("true"), "Expected CSV to contain 'true', got: \(csv)")
+        XCTAssertTrue(csv.contains("false"), "Expected CSV to contain 'false', got: \(csv)")
+        XCTAssertTrue(csv.contains("false,1,true,alpha") || csv.contains("archived,count,enabled,name"))
+    }
+
+    func testConverterManagerConcurrentSameStemBatchProducesDistinctOutputs() async throws {
+        let dir = try XCTUnwrap(tempDir)
+        let inputPNG = dir.appendingPathComponent("a.png")
+        let inputWebP = dir.appendingPathComponent("a.webp")
+        let outDir = dir.appendingPathComponent("same-stem-out", isDirectory: true)
+
+        try makeSyntheticPNG(at: inputPNG, width: 16, height: 16)
+
+        // Try generating a real WebP via ImageConverterService; fall back to a valid minimal 1x1 lossless WebP payload.
+        do {
+            try await ImageConverterService.convert(
+                inputURL: inputPNG,
+                outputURL: inputWebP,
+                sourceFormat: FormatRegistry.png,
+                targetFormat: FormatRegistry.webp,
+                preset: .balanced,
+                customBinaryPaths: [:]
+            )
+        } catch {
+            // Minimal valid 1x1 lossless WebP image (VP8L)
+            let minimalWebPBase64 = "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="
+            guard let webpData = Data(base64Encoded: minimalWebPBase64) else {
+                throw XCTSkip("Could not construct synthetic WebP fixture.")
+            }
+            try webpData.write(to: inputWebP)
+        }
+
+        try await Self.verifyStageAndBatchConversion(inputs: [inputPNG, inputWebP], outputDir: outDir)
+
+        let created = try FileManager.default.contentsOfDirectory(
+            at: outDir,
+            includingPropertiesForKeys: nil
+        )
+        let jpgFiles = created.filter { $0.pathExtension.lowercased() == "jpg" }
+        XCTAssertEqual(jpgFiles.count, 2, "Expected 2 distinct JPG outputs, found: \(jpgFiles.map(\.lastPathComponent))")
+        XCTAssertEqual(Set(jpgFiles.map(\.lastPathComponent)).count, 2)
+    }
+
     // MARK: - Image Conversions
 
     func testImageConversionsFromSyntheticPNG() async throws {
@@ -1435,6 +1621,150 @@ final class ConverterAndMediaTests: XCTestCase {
         )
         XCTAssertEqual(backgroundResult.track?.title, "Geleng Geleng")
         XCTAssertTrue(backgroundResult.fromBridge)
+    }
+
+    func testAppleScriptRunnerReturnsPromptlyWhenAlreadyCancelled() async {
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let task = Task<AppleScriptExecutionResult, Never> {
+            while !Task.isCancelled {
+                await Task.yield()
+            }
+            return await AppleScriptRunner.runDetailed("delay 5", timeoutSeconds: 5.0)
+        }
+        task.cancel()
+        let result = await task.value
+        let elapsed = CFAbsoluteTimeGetCurrent() - startedAt
+
+        XCTAssertEqual(result.exitStatus, -1)
+        XCTAssertFalse(result.timedOut)
+        XCTAssertNil(result.output)
+        XCTAssertLessThan(elapsed, 0.5, "Expected cancelled AppleScriptRunner call to return immediately, took \(elapsed)s")
+    }
+
+    func testMediaSourceNormalizedPriorityDeduplicatesAndCompletes() {
+        XCTAssertEqual(
+            MediaSource.normalizedPriority([.spotify, .spotify]),
+            [.spotify, .appleMusic, .youtubeMusic]
+        )
+        XCTAssertEqual(
+            MediaSource.normalizedPriority([]),
+            [.appleMusic, .spotify, .youtubeMusic]
+        )
+        XCTAssertEqual(
+            MediaSource.normalizedPriority([.youtubeMusic, .spotify, .appleMusic, .spotify]),
+            [.youtubeMusic, .spotify, .appleMusic]
+        )
+    }
+
+    func testMediaControllerAudioPlayingAndClearsStaleUserSelection() async throws {
+        try await Self.verifyMediaControllerAudioPlayingAndClearsStaleUserSelection()
+    }
+
+    @MainActor
+    private static func verifyMediaControllerAudioPlayingAndClearsStaleUserSelection() async throws {
+        let suiteName = "test.tibatibanotch.media.wave3.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let appState = AppState()
+        let settingsStore = SettingsStore(userDefaults: defaults)
+        settingsStore.settings.autoHideMediaWhenPaused = false
+        settingsStore.settings.mediaPriority = [.appleMusic, .spotify, .youtubeMusic]
+
+        let mockApple = MockMediaProvider(source: .appleMusic)
+        let mockSpotify = MockMediaProvider(source: .spotify)
+        let mockYT = MockMediaProvider(source: .youtubeMusic)
+
+        mockApple.currentTrack = MediaTrack(title: "Paused AM", artist: "A", isPlaying: false, source: .appleMusic)
+        mockSpotify.currentTrack = MediaTrack(title: "Paused SP", artist: "B", isPlaying: false, source: .spotify)
+
+        let manager = MediaControllerManager(
+            appState: appState,
+            settingsStore: settingsStore,
+            customProviders: [
+                .appleMusic: mockApple,
+                .spotify: mockSpotify,
+                .youtubeMusic: mockYT
+            ]
+        )
+
+        await manager.refreshAll()
+        XCTAssertTrue(appState.isMediaPlaying)
+        XCTAssertFalse(appState.isMediaAudioPlaying)
+
+        // Selecting a source with no track does not latch userSelectedSource.
+        manager.selectSource(.youtubeMusic)
+        XCTAssertNil(manager.userSelectedSource)
+        XCTAssertEqual(manager.activeSource, .appleMusic)
+
+        // Selecting a source with a track latches userSelectedSource.
+        manager.selectSource(.spotify)
+        XCTAssertEqual(manager.userSelectedSource, .spotify)
+        XCTAssertEqual(manager.activeSource, .spotify)
+
+        // Playing updates isMediaAudioPlaying to true.
+        mockSpotify.currentTrack = MediaTrack(title: "Playing SP", artist: "B", isPlaying: true, source: .spotify)
+        await manager.refreshAll()
+        XCTAssertTrue(appState.isMediaPlaying)
+        XCTAssertTrue(appState.isMediaAudioPlaying)
+
+        // Removing the selected source clears userSelectedSource automatically.
+        mockSpotify.currentTrack = nil
+        await manager.refreshAll()
+        XCTAssertNil(manager.userSelectedSource)
+        XCTAssertEqual(manager.activeSource, .appleMusic)
+        XCTAssertTrue(appState.isMediaPlaying)
+        XCTAssertFalse(appState.isMediaAudioPlaying)
+
+        manager.stop()
+    }
+
+    func testYouTubeMusicConcurrentBridgeWaitersAndAppleScriptEscaping() async {
+        await Self.verifyYouTubeMusicConcurrentBridgeWaitersAndAppleScriptEscaping()
+    }
+
+    @MainActor
+    private static func verifyYouTubeMusicConcurrentBridgeWaitersAndAppleScriptEscaping() async {
+        XCTAssertEqual(
+            YouTubeMusicProvider.escapeForAppleScript("a\\b\"c\nd\re\0f"),
+            "a\\\\b\\\"c\\nd\\ref"
+        )
+
+        let provider = YouTubeMusicProvider()
+        let payload = YTMusicBridgePayload(
+            title: "Multi Browser Track",
+            artist: "Test Artist",
+            duration: 180.0,
+            position: 10.0,
+            isPlaying: true,
+            tabURL: "https://music.youtube.com/watch?v=multi1"
+        )
+        _ = provider.ingestBridgePayload(payload)
+
+        let waiter1Started = CFAbsoluteTimeGetCurrent()
+        let waiter1 = Task {
+            await provider.waitForBridgeCommands(timeoutSeconds: 2.0)
+        }
+        let waiter2 = Task {
+            await provider.waitForBridgeCommands(timeoutSeconds: 2.0)
+        }
+
+        // Wait briefly so both waiters are registered concurrently without evicting each other.
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        await provider.send(.next)
+        let firstCommands = await waiter1.value
+        XCTAssertEqual(firstCommands, ["next"])
+
+        // Confirm waiter2 was NOT evicted early at 0 ms and still receives the next command.
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        await provider.send(.pause)
+        let secondCommands = await waiter2.value
+        let elapsed = CFAbsoluteTimeGetCurrent() - waiter1Started
+
+        XCTAssertEqual(secondCommands, ["pause"])
+        XCTAssertLessThan(elapsed, 1.0, "Expected both waiters to resolve from commands, took \(elapsed)s")
+
+        provider.stopObserving()
     }
 
     // MARK: - Helpers
