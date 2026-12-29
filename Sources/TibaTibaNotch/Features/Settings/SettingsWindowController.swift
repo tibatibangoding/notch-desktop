@@ -13,8 +13,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private let updateChecker: UpdateCheckerService
     private let navigation = SettingsNavigationModel()
 
-    private var hasPositionedOnce = false
-
     public init(
         settingsStore: SettingsStore,
         queueManager: AgentQueueManager,
@@ -48,10 +46,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         setActivationPolicyIfAllowed(.regular)
 
         let targetWindow = ensureWindow()
-        if !hasPositionedOnce {
-            targetWindow.center()
-            hasPositionedOnce = true
-        }
         if targetWindow.isMiniaturized {
             targetWindow.deminiaturize(nil)
         }
@@ -60,8 +54,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         if switchedToRegular {
             DispatchQueue.main.async { [weak targetWindow] in
+                guard let window = targetWindow, window.isVisible else { return }
                 NSApp.activate(ignoringOtherApps: true)
-                targetWindow?.makeKeyAndOrderFront(nil)
+                window.makeKeyAndOrderFront(nil)
             }
         }
     }
@@ -115,7 +110,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         newWindow.isReleasedWhenClosed = false
         newWindow.delegate = self
         newWindow.center()
-        hasPositionedOnce = true
 
         self.window = newWindow
         return newWindow

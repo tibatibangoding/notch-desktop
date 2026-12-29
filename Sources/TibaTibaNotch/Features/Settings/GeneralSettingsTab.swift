@@ -136,7 +136,7 @@ struct GeneralSettingsTab: View {
                         )
 
                     Picker("", selection: hotkeyPresetBinding) {
-                        ForEach(Self.hotkeyPresets, id: \.displayString) { preset in
+                        ForEach(availableHotkeyOptions, id: \.displayString) { preset in
                             Text(preset.displayString).tag(preset.displayString)
                         }
                     }
@@ -201,16 +201,25 @@ struct GeneralSettingsTab: View {
         )
     }
 
+    private var availableHotkeyOptions: [HotkeyShortcut] {
+        let current = settingsStore.settings.globalHotkey
+        if Self.hotkeyPresets.contains(current) {
+            return Self.hotkeyPresets
+        }
+        return [current] + Self.hotkeyPresets
+    }
+
     private var hotkeyPresetBinding: Binding<String> {
         Binding(
             get: {
-                if let match = Self.hotkeyPresets.first(where: { $0 == settingsStore.settings.globalHotkey }) {
+                let options = availableHotkeyOptions
+                if let match = options.first(where: { $0 == settingsStore.settings.globalHotkey }) {
                     return match.displayString
                 }
                 return settingsStore.settings.globalHotkey.displayString
             },
             set: { selectedDisplay in
-                if let match = Self.hotkeyPresets.first(where: { $0.displayString == selectedDisplay }) {
+                if let match = availableHotkeyOptions.first(where: { $0.displayString == selectedDisplay }) {
                     settingsStore.settings.globalHotkey = match
                 }
             }
@@ -218,12 +227,40 @@ struct GeneralSettingsTab: View {
     }
 
     private func refreshConnectedScreens() {
-        var result: [(id: String, name: String)] = []
+        var uniqueScreens: [(id: String, baseName: String, resolution: String)] = []
         var seen: Set<String> = []
         for screen in NSScreen.screens {
             let identifier = NotchGeometry.screenIdentifier(for: screen)
             guard seen.insert(identifier).inserted else { continue }
-            result.append((id: identifier, name: screen.localizedName))
+            let width = Int(screen.frame.width.rounded())
+            let height = Int(screen.frame.height.rounded())
+            uniqueScreens.append((
+                id: identifier,
+                baseName: screen.localizedName,
+                resolution: "\(width)×\(height)"
+            ))
+        }
+
+        let nameCounts = Dictionary(grouping: uniqueScreens, by: \.baseName).mapValues(\.count)
+        let resNameCounts = Dictionary(grouping: uniqueScreens, by: { "\($0.baseName) (\($0.resolution))" }).mapValues(\.count)
+
+        var seenLabels: [String: Int] = [:]
+        var result: [(id: String, name: String)] = []
+        for entry in uniqueScreens {
+            let label: String
+            if (nameCounts[entry.baseName] ?? 0) > 1 {
+                let withResolution = "\(entry.baseName) (\(entry.resolution))"
+                if (resNameCounts[withResolution] ?? 0) > 1 {
+                    let index = (seenLabels[withResolution] ?? 0) + 1
+                    seenLabels[withResolution] = index
+                    label = "\(withResolution) #\(index)"
+                } else {
+                    label = withResolution
+                }
+            } else {
+                label = entry.baseName
+            }
+            result.append((id: entry.id, name: label))
         }
         connectedScreens = result
     }

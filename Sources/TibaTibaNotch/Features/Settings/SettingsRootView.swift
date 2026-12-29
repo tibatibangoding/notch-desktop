@@ -58,14 +58,14 @@ public final class SettingsNavigationModel: ObservableObject {
 
 public struct SettingsRootView: View {
     @ObservedObject private var navigation: SettingsNavigationModel
-    @ObservedObject private var settingsStore: SettingsStore
-    @ObservedObject private var queueManager: AgentQueueManager
-    @ObservedObject private var hookInstaller: HookInstallerService
-    @ObservedObject private var mediaManager: MediaControllerManager
-    @ObservedObject private var discordWebManager: DiscordWebViewManager
-    @ObservedObject private var discordManager: DiscordRPCManager
-    @ObservedObject private var converterManager: ConverterManager
-    @ObservedObject private var updateChecker: UpdateCheckerService
+    private let settingsStore: SettingsStore
+    private let queueManager: AgentQueueManager
+    private let hookInstaller: HookInstallerService
+    private let mediaManager: MediaControllerManager
+    private let discordWebManager: DiscordWebViewManager
+    private let discordManager: DiscordRPCManager
+    private let converterManager: ConverterManager
+    private let updateChecker: UpdateCheckerService
 
     public init(
         navigation: SettingsNavigationModel,
