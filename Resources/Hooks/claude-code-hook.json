@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "TTN_PORT=__TTN_PORT__ __TTN_HOOKS_DIR__/ttn-hook.sh --agent claude_code --type tool_permission"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "TTN_PORT=__TTN_PORT__ __TTN_HOOKS_DIR__/ttn-hook.sh --agent claude_code --type question --non-blocking"
+          }
+        ]
+      }
+    ]
+  }
+}
