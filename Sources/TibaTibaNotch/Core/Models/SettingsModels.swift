@@ -26,6 +26,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var hoverDelayMs: Int
     public var fullscreenBehavior: FullscreenBehavior
     public var globalHotkey: HotkeyShortcut
+    public var showIdleMascot: Bool
 
     // AI Agents
     public var hookServerPort: Int
@@ -64,6 +65,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         hoverDelayMs: Int = 220,
         fullscreenBehavior: FullscreenBehavior = .compactOnly,
         globalHotkey: HotkeyShortcut = .defaultShortcut,
+        showIdleMascot: Bool = true,
         hookServerPort: Int = 7842,
         hookBearerToken: String = "",
         enabledAgents: [AgentKind: Bool] = AppSettings.defaultEnabledAgents,
@@ -89,6 +91,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.hoverDelayMs = hoverDelayMs
         self.fullscreenBehavior = fullscreenBehavior
         self.globalHotkey = globalHotkey
+        self.showIdleMascot = showIdleMascot
         self.hookServerPort = hookServerPort
         self.hookBearerToken = hookBearerToken
         self.enabledAgents = enabledAgents
@@ -116,6 +119,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case hoverDelayMs
         case fullscreenBehavior
         case globalHotkey
+        case showIdleMascot
         case hookServerPort
         case hookBearerToken
         case enabledAgents
@@ -146,6 +150,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.hoverDelayMs = try container.decodeIfPresent(Int.self, forKey: .hoverDelayMs) ?? defaults.hoverDelayMs
         self.fullscreenBehavior = try container.decodeIfPresent(FullscreenBehavior.self, forKey: .fullscreenBehavior) ?? defaults.fullscreenBehavior
         self.globalHotkey = try container.decodeIfPresent(HotkeyShortcut.self, forKey: .globalHotkey) ?? defaults.globalHotkey
+        self.showIdleMascot = try container.decodeIfPresent(Bool.self, forKey: .showIdleMascot) ?? defaults.showIdleMascot
         self.hookServerPort = try container.decodeIfPresent(Int.self, forKey: .hookServerPort) ?? defaults.hookServerPort
         self.hookBearerToken = try container.decodeIfPresent(String.self, forKey: .hookBearerToken) ?? defaults.hookBearerToken
         self.enabledAgents = try container.decodeIfPresent([AgentKind: Bool].self, forKey: .enabledAgents) ?? defaults.enabledAgents

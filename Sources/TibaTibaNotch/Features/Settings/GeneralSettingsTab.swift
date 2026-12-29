@@ -144,6 +144,19 @@ struct GeneralSettingsTab: View {
                     .pickerStyle(.menu)
                     .frame(width: 112)
                 }
+
+                Divider()
+
+                Toggle(isOn: $settingsStore.settings.showIdleMascot) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Show idle notch mascot")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("Display the animated companion mascot in the idle notch")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
             }
 
             SettingsSectionCard("Defaults") {
