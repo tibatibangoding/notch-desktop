@@ -24,7 +24,6 @@ public enum NotchTheme {
     )
 
     // MARK: - Typography
-    public static let titleFont: Font = .system(size: 13, weight: .semibold, design: .default)
     public static let bodyFont: Font = .system(size: 12, weight: .regular, design: .default)
     public static let captionFont: Font = .system(size: 11, weight: .medium, design: .default)
     public static let microFont: Font = .system(size: 10, weight: .medium, design: .default)
@@ -33,7 +32,6 @@ public enum NotchTheme {
 
     // MARK: - Radii
     public static let cardCornerRadius: CGFloat = 10
-    public static let pillCornerRadius: CGFloat = 12
     public static let topEarRadius: CGFloat = 6
     public static let bottomCornerRadius: CGFloat = 16
 }
@@ -75,6 +73,58 @@ public extension Color {
     }
 }
 
+private func makeNotchPath(
+    in rect: CGRect,
+    topCornerRadius: CGFloat,
+    bottomCornerRadius: CGFloat,
+    closed: Bool
+) -> Path {
+    var path = Path()
+    let top = max(0, min(topCornerRadius, rect.width * 0.25, rect.height * 0.5))
+    let bottom = max(0, min(bottomCornerRadius, (rect.width - 2 * top) * 0.5, rect.height - top))
+
+    // Top-left outer ear tip
+    path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+
+    // Concave top-left ear curving down into the left vertical edge
+    path.addQuadCurve(
+        to: CGPoint(x: rect.minX + top, y: rect.minY + top),
+        control: CGPoint(x: rect.minX + top, y: rect.minY)
+    )
+
+    // Left edge down to bottom-left corner
+    path.addLine(to: CGPoint(x: rect.minX + top, y: rect.maxY - bottom))
+
+    // Bottom-left rounded corner
+    path.addQuadCurve(
+        to: CGPoint(x: rect.minX + top + bottom, y: rect.maxY),
+        control: CGPoint(x: rect.minX + top, y: rect.maxY)
+    )
+
+    // Bottom edge
+    path.addLine(to: CGPoint(x: rect.maxX - top - bottom, y: rect.maxY))
+
+    // Bottom-right rounded corner
+    path.addQuadCurve(
+        to: CGPoint(x: rect.maxX - top, y: rect.maxY - bottom),
+        control: CGPoint(x: rect.maxX - top, y: rect.maxY)
+    )
+
+    // Right edge up to top-right ear
+    path.addLine(to: CGPoint(x: rect.maxX - top, y: rect.minY + top))
+
+    // Concave top-right ear curving out to top-right outer tip
+    path.addQuadCurve(
+        to: CGPoint(x: rect.maxX, y: rect.minY),
+        control: CGPoint(x: rect.maxX - top, y: rect.minY)
+    )
+
+    if closed {
+        path.closeSubpath()
+    }
+    return path
+}
+
 public struct NotchShape: Shape {
     public var topCornerRadius: CGFloat
     public var bottomCornerRadius: CGFloat
@@ -93,48 +143,12 @@ public struct NotchShape: Shape {
     }
 
     public func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let top = max(0, min(topCornerRadius, rect.width * 0.25, rect.height * 0.5))
-        let bottom = max(0, min(bottomCornerRadius, (rect.width - 2 * top) * 0.5, rect.height - top))
-
-        // Top-left outer ear tip
-        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-
-        // Concave top-left ear curving down into the left vertical edge
-        path.addQuadCurve(
-            to: CGPoint(x: rect.minX + top, y: rect.minY + top),
-            control: CGPoint(x: rect.minX + top, y: rect.minY)
+        makeNotchPath(
+            in: rect,
+            topCornerRadius: topCornerRadius,
+            bottomCornerRadius: bottomCornerRadius,
+            closed: true
         )
-
-        // Left edge down to bottom-left corner
-        path.addLine(to: CGPoint(x: rect.minX + top, y: rect.maxY - bottom))
-
-        // Bottom-left rounded corner
-        path.addQuadCurve(
-            to: CGPoint(x: rect.minX + top + bottom, y: rect.maxY),
-            control: CGPoint(x: rect.minX + top, y: rect.maxY)
-        )
-
-        // Bottom edge
-        path.addLine(to: CGPoint(x: rect.maxX - top - bottom, y: rect.maxY))
-
-        // Bottom-right rounded corner
-        path.addQuadCurve(
-            to: CGPoint(x: rect.maxX - top, y: rect.maxY - bottom),
-            control: CGPoint(x: rect.maxX - top, y: rect.maxY)
-        )
-
-        // Right edge up to top-right ear
-        path.addLine(to: CGPoint(x: rect.maxX - top, y: rect.minY + top))
-
-        // Concave top-right ear curving out to top-right outer tip
-        path.addQuadCurve(
-            to: CGPoint(x: rect.maxX, y: rect.minY),
-            control: CGPoint(x: rect.maxX - top, y: rect.minY)
-        )
-
-        path.closeSubpath()
-        return path
     }
 }
 
@@ -156,47 +170,51 @@ public struct NotchOutlineShape: Shape {
     }
 
     public func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let top = max(0, min(topCornerRadius, rect.width * 0.25, rect.height * 0.5))
-        let bottom = max(0, min(bottomCornerRadius, (rect.width - 2 * top) * 0.5, rect.height - top))
-
-        // Top-left outer ear tip
-        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-
-        // Concave top-left ear curving down into the left vertical edge
-        path.addQuadCurve(
-            to: CGPoint(x: rect.minX + top, y: rect.minY + top),
-            control: CGPoint(x: rect.minX + top, y: rect.minY)
+        makeNotchPath(
+            in: rect,
+            topCornerRadius: topCornerRadius,
+            bottomCornerRadius: bottomCornerRadius,
+            closed: false
         )
+    }
+}
 
-        // Left edge down to bottom-left corner
-        path.addLine(to: CGPoint(x: rect.minX + top, y: rect.maxY - bottom))
+public enum DropURLParser {
+    public static func extractFileURL(from item: NSSecureCoding?) -> URL? {
+        let resolved: URL?
+        if let url = item as? URL {
+            resolved = url
+        } else if let nsURL = item as? NSURL {
+            resolved = nsURL as URL
+        } else if let data = item as? Data,
+                  let pathOrURL = String(data: data, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !pathOrURL.isEmpty {
+            if let url = URL(string: pathOrURL), url.isFileURL {
+                resolved = url
+            } else {
+                resolved = URL(fileURLWithPath: pathOrURL)
+            }
+        } else if let string = item as? String, !string.isEmpty {
+            if let url = URL(string: string), url.isFileURL {
+                resolved = url
+            } else {
+                resolved = URL(fileURLWithPath: string)
+            }
+        } else {
+            resolved = nil
+        }
 
-        // Bottom-left rounded corner
-        path.addQuadCurve(
-            to: CGPoint(x: rect.minX + top + bottom, y: rect.maxY),
-            control: CGPoint(x: rect.minX + top, y: rect.maxY)
-        )
+        guard let url = resolved else { return nil }
+        return normalizeFileURL(url)
+    }
 
-        // Bottom edge
-        path.addLine(to: CGPoint(x: rect.maxX - top - bottom, y: rect.maxY))
-
-        // Bottom-right rounded corner
-        path.addQuadCurve(
-            to: CGPoint(x: rect.maxX - top, y: rect.maxY - bottom),
-            control: CGPoint(x: rect.maxX - top, y: rect.maxY)
-        )
-
-        // Right edge up to top-right ear
-        path.addLine(to: CGPoint(x: rect.maxX - top, y: rect.minY + top))
-
-        // Concave top-right ear curving out to top-right outer tip
-        path.addQuadCurve(
-            to: CGPoint(x: rect.maxX, y: rect.minY),
-            control: CGPoint(x: rect.maxX - top, y: rect.minY)
-        )
-
-        return path
+    public static func normalizeFileURL(_ url: URL) -> URL {
+        guard url.isFileURL else { return url }
+        if url.absoluteString.hasPrefix("file:///.file/id=") {
+            return (url as NSURL).filePathURL ?? url
+        }
+        return url
     }
 }
 
@@ -261,27 +279,33 @@ private final class PointingHandCursorNSView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard isEnabled else { return }
         isPointerInside = true
-        NSCursor.pointingHand.set()
+        if isEnabled {
+            NSCursor.pointingHand.set()
+        }
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        guard isEnabled else { return }
         isPointerInside = true
-        NSCursor.pointingHand.set()
+        if isEnabled {
+            NSCursor.pointingHand.set()
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
         guard isPointerInside else { return }
         isPointerInside = false
-        NSCursor.arrow.set()
+        if NSCursor.current == .pointingHand {
+            NSCursor.arrow.set()
+        }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil && isPointerInside {
             isPointerInside = false
-            NSCursor.arrow.set()
+            if NSCursor.current == .pointingHand {
+                NSCursor.arrow.set()
+            }
         }
         super.viewWillMove(toWindow: newWindow)
     }
@@ -297,10 +321,14 @@ private struct PointingHandCursorOverlay: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: PointingHandCursorNSView, context: Context) {
+        let wasEnabled = nsView.isEnabled
         nsView.isEnabled = isEnabled
-        if !isEnabled && nsView.isPointerInside {
-            nsView.isPointerInside = false
-            NSCursor.arrow.set()
+        if nsView.isPointerInside && wasEnabled != isEnabled {
+            if isEnabled {
+                NSCursor.pointingHand.set()
+            } else if NSCursor.current == .pointingHand {
+                NSCursor.arrow.set()
+            }
         }
     }
 }

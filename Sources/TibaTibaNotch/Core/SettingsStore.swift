@@ -9,22 +9,42 @@ public final class SettingsStore: ObservableObject {
 
     @Published public var settings: AppSettings {
         didSet {
-            guard isInitialized else { return }
-            persist()
+            guard isInitialized, settings != oldValue else { return }
+            isDirty = true
+            if debounceInterval <= 0 {
+                flush()
+            } else {
+                scheduleDebouncedPersist()
+            }
         }
     }
 
     private let userDefaults: UserDefaults
+    private let encoder = JSONEncoder()
+    private let debounceInterval: TimeInterval
+    private var pendingPersistTask: Task<Void, Never>?
+    private var isDirty = false
     private var isInitialized = false
 
-    public init(userDefaults: UserDefaults = .standard) {
+    public init(userDefaults: UserDefaults = .standard, debounceInterval: TimeInterval? = nil) {
         self.userDefaults = userDefaults
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.debounceInterval = debounceInterval ?? (isRunningTests ? 0 : 0.25)
         self.settings = Self.load(from: userDefaults)
         self.isInitialized = true
     }
 
     public func resetToDefaults() {
         settings = .default
+        flush()
+    }
+
+    public func flush() {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+        guard isDirty else { return }
+        persist()
+        isDirty = false
     }
 
     public func isAgentEnabled(_ agent: AgentKind) -> Bool {
@@ -40,7 +60,7 @@ public final class SettingsStore: ObservableObject {
                         try service.register()
                     }
                 } else {
-                    if service.status == .enabled {
+                    if service.status == .enabled || service.status == .requiresApproval {
                         try service.unregister()
                     }
                 }
@@ -105,8 +125,19 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
+    private func scheduleDebouncedPersist() {
+        pendingPersistTask?.cancel()
+        let delayNanos = UInt64(max(0, debounceInterval) * 1_000_000_000)
+        pendingPersistTask = Task { @MainActor [weak self] in
+            if delayNanos > 0 {
+                try? await Task.sleep(nanoseconds: delayNanos)
+            }
+            guard !Task.isCancelled, let self = self else { return }
+            self.flush()
+        }
+    }
+
     private func persist() {
-        let encoder = JSONEncoder()
         guard let data = try? encoder.encode(settings) else { return }
         userDefaults.set(data, forKey: Self.storageKey)
     }
