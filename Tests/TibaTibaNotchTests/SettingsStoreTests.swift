@@ -1,0 +1,240 @@
+import Carbon.HIToolbox
+import Foundation
+import XCTest
+@testable import TibaTibaNotch
+
+final class SettingsStoreTests: XCTestCase {
+    private var suiteName: String!
+    private var userDefaults: UserDefaults!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        suiteName = "test.tibatibanotch.settings.\(UUID().uuidString)"
+        userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    }
+
+    override func tearDownWithError() throws {
+        if let suiteName = suiteName {
+            userDefaults?.removePersistentDomain(forName: suiteName)
+        }
+        userDefaults = nil
+        suiteName = nil
+        try super.tearDownWithError()
+    }
+
+    func testSettingsPersistenceRoundTrip() async throws {
+        let suite = try XCTUnwrap(suiteName)
+        try await Self.verifySettingsPersistenceRoundTrip(suiteName: suite)
+    }
+
+    @MainActor
+    private static func verifySettingsPersistenceRoundTrip(suiteName: String) throws {
+        let userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let store = SettingsStore(userDefaults: userDefaults)
+
+        // General
+        store.settings.launchAtLogin = true
+        store.settings.displayPreference = .specific(id: "DELL-U2723QE")
+        store.settings.hoverDelayMs = 450
+        store.settings.fullscreenBehavior = .show
+        store.settings.globalHotkey = HotkeyShortcut(
+            keyCode: 46,
+            modifiers: UInt32(cmdKey | shiftKey),
+            displayString: "⌘⇧M"
+        )
+
+        // Agents
+        store.settings.hookServerPort = 9876
+        store.settings.hookBearerToken = "secret-bearer-token"
+        store.settings.enabledAgents = [
+            .claudeCode: true,
+            .codex: false,
+            .antigravity: true,
+            .opencode: false,
+            .hermes: true
+        ]
+
+        // Media
+        store.settings.mediaPriority = [.youtubeMusic, .spotify, .appleMusic]
+        store.settings.autoHideMediaWhenPaused = false
+
+        // Discord
+        store.settings.discordNotificationLevel = .all
+        store.settings.discordIdleSuspendMinutes = 25
+        store.settings.discordClientId = "1234567890"
+        store.settings.discordClientSecret = "super-secret"
+        store.settings.discordRedirectURI = "http://127.0.0.1:8080/callback"
+
+        // Converter
+        store.settings.converterOutputLocation = .sameAsSource
+        store.settings.defaultQualityPreset = .webOptimized
+        store.settings.customBinaryPaths = [
+            "ffmpeg": "/opt/homebrew/bin/ffmpeg",
+            "pandoc": "/usr/local/bin/pandoc",
+            "7zz": "/opt/homebrew/bin/7zz",
+            "magick": "/opt/homebrew/bin/magick"
+        ]
+
+        // About
+        store.settings.appcastURL = "https://example.com/appcast.xml"
+        store.settings.autoCheckUpdates = false
+
+        let expected = store.settings
+        let reloaded = SettingsStore(userDefaults: userDefaults)
+
+        // General
+        XCTAssertEqual(reloaded.settings.launchAtLogin, expected.launchAtLogin)
+        XCTAssertEqual(reloaded.settings.displayPreference, expected.displayPreference)
+        XCTAssertEqual(reloaded.settings.hoverDelayMs, expected.hoverDelayMs)
+        XCTAssertEqual(reloaded.settings.fullscreenBehavior, expected.fullscreenBehavior)
+        XCTAssertEqual(reloaded.settings.globalHotkey, expected.globalHotkey)
+
+        // Agents
+        XCTAssertEqual(reloaded.settings.hookServerPort, expected.hookServerPort)
+        XCTAssertEqual(reloaded.settings.hookBearerToken, expected.hookBearerToken)
+        XCTAssertEqual(reloaded.settings.enabledAgents, expected.enabledAgents)
+
+        // Media
+        XCTAssertEqual(reloaded.settings.mediaPriority, expected.mediaPriority)
+        XCTAssertEqual(reloaded.settings.autoHideMediaWhenPaused, expected.autoHideMediaWhenPaused)
+
+        // Discord
+        XCTAssertEqual(reloaded.settings.discordNotificationLevel, expected.discordNotificationLevel)
+        XCTAssertEqual(reloaded.settings.discordIdleSuspendMinutes, expected.discordIdleSuspendMinutes)
+        XCTAssertEqual(reloaded.settings.discordClientId, expected.discordClientId)
+        XCTAssertEqual(reloaded.settings.discordClientSecret, expected.discordClientSecret)
+        XCTAssertEqual(reloaded.settings.discordRedirectURI, expected.discordRedirectURI)
+
+        // Converter
+        XCTAssertEqual(reloaded.settings.converterOutputLocation, expected.converterOutputLocation)
+        XCTAssertEqual(reloaded.settings.defaultQualityPreset, expected.defaultQualityPreset)
+        XCTAssertEqual(reloaded.settings.customBinaryPaths, expected.customBinaryPaths)
+
+        // About
+        XCTAssertEqual(reloaded.settings.appcastURL, expected.appcastURL)
+        XCTAssertEqual(reloaded.settings.autoCheckUpdates, expected.autoCheckUpdates)
+        XCTAssertEqual(reloaded.settings, expected)
+    }
+
+    func testSettingsBackwardCompatibleDecodingMissingDiscordRPCFields() throws {
+        let legacyJSON = """
+        {
+          "launchAtLogin": true,
+          "hoverDelayMs": 320,
+          "discordNotificationLevel": "all",
+          "discordIdleSuspendMinutes": 15
+        }
+        """
+        let data = try XCTUnwrap(legacyJSON.data(using: .utf8))
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
+
+        XCTAssertTrue(decoded.launchAtLogin)
+        XCTAssertEqual(decoded.hoverDelayMs, 320)
+        XCTAssertEqual(decoded.discordNotificationLevel, .all)
+        XCTAssertEqual(decoded.discordIdleSuspendMinutes, 15)
+        XCTAssertEqual(decoded.discordClientId, "")
+        XCTAssertEqual(decoded.discordClientSecret, "")
+        XCTAssertEqual(decoded.discordRedirectURI, "http://127.0.0.1")
+        XCTAssertEqual(decoded.discordAccessToken, "")
+        XCTAssertEqual(decoded.discordRefreshToken, "")
+    }
+
+    func testResetToDefaultsAndIsAgentEnabled() async throws {
+        let suite = try XCTUnwrap(suiteName)
+        try await Self.verifyResetToDefaultsAndIsAgentEnabled(suiteName: suite)
+    }
+
+    @MainActor
+    private static func verifyResetToDefaultsAndIsAgentEnabled(suiteName: String) throws {
+        let userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let store = SettingsStore(userDefaults: userDefaults)
+
+        store.settings.enabledAgents[.codex] = false
+        store.settings.enabledAgents[.hermes] = false
+        store.settings.hookServerPort = 9001
+        store.settings.autoHideMediaWhenPaused = false
+        store.settings.defaultQualityPreset = .lossless
+
+        XCTAssertTrue(store.isAgentEnabled(.claudeCode))
+        XCTAssertFalse(store.isAgentEnabled(.codex))
+        XCTAssertTrue(store.isAgentEnabled(.antigravity))
+        XCTAssertTrue(store.isAgentEnabled(.opencode))
+        XCTAssertFalse(store.isAgentEnabled(.hermes))
+
+        store.resetToDefaults()
+
+        XCTAssertEqual(store.settings, AppSettings.default)
+        for agent in AgentKind.allCases {
+            XCTAssertTrue(store.isAgentEnabled(agent), "Expected \(agent.rawValue) to be enabled after reset")
+        }
+    }
+
+    func testHookInstallerConfigSnippetsInterpolatePortAndToken() async {
+        await MainActor.run {
+            let customPort = 9876
+            let customToken = "secret-tok"
+
+            for agent in AgentKind.allCases {
+                let snippet = HookInstallerService.configSnippet(
+                    for: agent,
+                    port: customPort,
+                    bearerToken: customToken
+                )
+                XCTAssertTrue(
+                    snippet.contains(String(customPort)),
+                    "Expected snippet for \(agent.rawValue) to contain port \(customPort)"
+                )
+                XCTAssertTrue(
+                    snippet.contains(customToken),
+                    "Expected snippet for \(agent.rawValue) to contain token '\(customToken)'"
+                )
+            }
+        }
+    }
+
+    func testResourcesHookScriptsExistAndParse() throws {
+        // Resolve <repo>/Resources/Hooks relative to this test file path.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // TibaTibaNotchTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+        let hooksDir = repoRoot
+            .appendingPathComponent("Resources", isDirectory: true)
+            .appendingPathComponent("Hooks", isDirectory: true)
+
+        guard FileManager.default.fileExists(atPath: hooksDir.path) else {
+            throw XCTSkip("Resources/Hooks directory not reachable from test sandbox at \(hooksDir.path)")
+        }
+
+        let shellScripts = [
+            "ttn-hook.sh",
+            "codex-hook.sh",
+            "antigravity-hook.sh",
+            "opencode-hook.sh",
+            "hermes-hook.sh"
+        ]
+
+        for name in shellScripts {
+            let scriptURL = hooksDir.appendingPathComponent(name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: scriptURL.path), "Missing hook script: \(name)")
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.arguments = ["-n", scriptURL.path]
+            let stderrPipe = Pipe()
+            process.standardError = stderrPipe
+            process.standardOutput = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+
+            let stderr = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            XCTAssertEqual(process.terminationStatus, 0, "bash -n failed for \(name): \(stderr)")
+        }
+
+        let claudeJSONURL = hooksDir.appendingPathComponent("claude-code-hook.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: claudeJSONURL.path), "Missing claude-code-hook.json")
+        let jsonData = try Data(contentsOf: claudeJSONURL)
+        let parsed = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+        XCTAssertNotNil(parsed?["hooks"] as? [String: Any], "Expected top-level 'hooks' object in claude-code-hook.json")
+    }
+}
