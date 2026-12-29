@@ -70,6 +70,7 @@ public final class NotchWindowController: NSWindowController {
         self.cachedDisplayPreference = settingsStore.settings.displayPreference
         self.cachedFullscreenBehavior = settingsStore.settings.fullscreenBehavior
         self.baselineDragChangeCount = NSPasteboard(name: .drag).changeCount
+        appState.showIdleMascot = settingsStore.settings.showIdleMascot
 
         let initialScreen = NotchGeometry.resolveScreen(
             preference: settingsStore.settings.displayPreference,
@@ -96,6 +97,7 @@ public final class NotchWindowController: NSWindowController {
         }
 
         let createdPanel = NotchPanel(contentRect: initialFrame)
+        appState.panelScreenFrame = initialFrame
         let containerView = NSView(frame: NSRect(origin: .zero, size: initialFrame.size))
         containerView.wantsLayer = true
         containerView.layer?.backgroundColor = NSColor.clear.cgColor
@@ -271,6 +273,19 @@ public final class NotchWindowController: NSWindowController {
                     displayPreference: pair.0,
                     fullscreenBehavior: pair.1
                 )
+            }
+            .store(in: &cancellables)
+
+        settingsStore.$settings
+            .map(\.showIdleMascot)
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] showMascot in
+                guard let self = self else { return }
+                if self.appState.showIdleMascot != showMascot {
+                    self.appState.showIdleMascot = showMascot
+                }
             }
             .store(in: &cancellables)
 
@@ -521,6 +536,7 @@ public final class NotchWindowController: NSWindowController {
     }
 
     private func applyPanelFrame(_ targetFrame: NSRect, animated: Bool) {
+        appState.panelScreenFrame = targetFrame
         let currentFrame = panel.frame
         if abs(currentFrame.origin.x - targetFrame.origin.x) < 0.5 &&
             abs(currentFrame.origin.y - targetFrame.origin.y) < 0.5 &&

@@ -20,6 +20,8 @@ public final class AppState: ObservableObject {
     @Published public var hasPhysicalNotch: Bool = false
     @Published public var physicalNotchWidth: CGFloat = 0
     @Published public var physicalNotchHeight: CGFloat = 0
+    @Published public var showIdleMascot: Bool = true
+    public var panelScreenFrame: NSRect = .zero
 
     public var hasIdleActivity: Bool {
         pendingAgentCount > 0 || isMediaPlaying || discordUnreadCount > 0 || discordMentionCount > 0

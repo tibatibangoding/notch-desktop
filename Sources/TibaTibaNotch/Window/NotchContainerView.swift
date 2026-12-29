@@ -19,6 +19,7 @@ public struct NotchContainerView<
     @State private var isDropTargeted: Bool = false
     @State private var isHoveringCompactClose: Bool = false
     @State private var isHoveringSettings: Bool = false
+    @State private var isHoveringIdle: Bool = false
     @State private var hoveredTab: NotchTab?
     @State private var cachedArtworkImage: NSImage?
 
@@ -119,56 +120,234 @@ public struct NotchContainerView<
 
     // MARK: - Idle State
 
+    public static func shouldShowMediaThumbnailOverMascot(
+        isMediaPlaying: Bool,
+        pendingAgentCount: Int,
+        hasPhysicalNotch: Bool
+    ) -> Bool {
+        isMediaPlaying && pendingAgentCount == 0 && hasPhysicalNotch
+    }
+
+    private var mascotActive: Bool {
+        (appState.notchState == .idle) && appState.isPanelVisible && !appState.isScreenAsleep
+    }
+
+    private var mascotMood: NotchMascotMood {
+        NotchMascotMood.resolve(
+            pendingAgentCount: appState.pendingAgentCount,
+            isMediaAudioPlaying: appState.isMediaAudioPlaying
+        )
+    }
+
+    private var mascotAnchorPoint: CGPoint? {
+        appState.panelScreenFrame.width > 0
+            ? CGPoint(x: appState.panelScreenFrame.minX + 18, y: appState.panelScreenFrame.midY)
+            : nil
+    }
+
     @ViewBuilder
     private var idleView: some View {
-        if appState.hasPhysicalNotch {
-            HStack(spacing: 0) {
-                Group {
-                    if appState.hasIdleActivity {
-                        leftIdleIndicator
-                    } else {
-                        Circle()
-                            .fill(Color.white.opacity(0.32))
-                            .frame(width: 4, height: 4)
+        if appState.showIdleMascot {
+            if appState.hasPhysicalNotch {
+                HStack(spacing: 0) {
+                    Group {
+                        if Self.shouldShowMediaThumbnailOverMascot(
+                            isMediaPlaying: appState.isMediaPlaying,
+                            pendingAgentCount: appState.pendingAgentCount,
+                            hasPhysicalNotch: true
+                        ) {
+                            idleArtworkThumbnail(size: 22)
+                        } else {
+                            NotchMascotView(
+                                mood: mascotMood,
+                                mediaAccentHex: appState.activeMediaAccentHex,
+                                isActive: mascotActive,
+                                isHovered: isHoveringIdle,
+                                anchorScreenPoint: mascotAnchorPoint,
+                                canvasSize: 28
+                            )
+                        }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+
+                    Spacer(minLength: 0)
+                        .frame(width: max(0, appState.physicalNotchWidth))
+
+                    mascotRightWingIndicator
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(currentShape)
+                .onHover { hovering in
+                    isHoveringIdle = hovering
+                }
+                .onTapGesture {
+                    appState.expand()
+                }
+            } else {
+                HStack(spacing: 0) {
+                    Group {
+                        if appState.isMediaPlaying && appState.pendingAgentCount == 0 {
+                            let shiftedAnchorPoint = mascotAnchorPoint.map {
+                                CGPoint(x: $0.x + 26, y: $0.y)
+                            }
+                            HStack(spacing: 6) {
+                                idleArtworkThumbnail(size: 20)
 
-                Spacer(minLength: 0)
-                    .frame(width: max(0, appState.physicalNotchWidth))
-
-                Group {
-                    if appState.hasIdleActivity {
-                        rightIdleIndicator
-                    } else {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .medium))
-                            .foregroundColor(Color.white.opacity(0.32))
+                                NotchMascotView(
+                                    mood: mascotMood,
+                                    mediaAccentHex: appState.activeMediaAccentHex,
+                                    isActive: mascotActive,
+                                    isHovered: isHoveringIdle,
+                                    anchorScreenPoint: shiftedAnchorPoint,
+                                    canvasSize: 24
+                                )
+                            }
+                        } else {
+                            NotchMascotView(
+                                mood: mascotMood,
+                                mediaAccentHex: appState.activeMediaAccentHex,
+                                isActive: mascotActive,
+                                isHovered: isHoveringIdle,
+                                anchorScreenPoint: mascotAnchorPoint,
+                                canvasSize: 26
+                            )
+                        }
                     }
+                    .padding(.leading, 8)
+                    .frame(maxHeight: .infinity, alignment: .leading)
+
+                    Spacer(minLength: 0)
+
+                    mascotNonNotchedTrailingIndicator
+                        .padding(.trailing, 10)
+                        .frame(maxHeight: .infinity, alignment: .trailing)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            }
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(currentShape)
-            .onTapGesture {
-                appState.expand()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(currentShape)
+                .onHover { hovering in
+                    isHoveringIdle = hovering
+                }
+                .onTapGesture {
+                    appState.expand()
+                }
             }
         } else {
-            HStack(spacing: 0) {
-                leftIdleIndicator
-                    .frame(width: 44, alignment: .leading)
+            if appState.hasPhysicalNotch {
+                HStack(spacing: 0) {
+                    Group {
+                        if appState.hasIdleActivity {
+                            leftIdleIndicator
+                        } else {
+                            Circle()
+                                .fill(Color.white.opacity(0.32))
+                                .frame(width: 4, height: 4)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
+                        .frame(width: max(0, appState.physicalNotchWidth))
 
-                rightIdleIndicator
-                    .frame(width: 44, alignment: .trailing)
+                    Group {
+                        if appState.hasIdleActivity {
+                            rightIdleIndicator
+                        } else {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .medium))
+                                .foregroundColor(Color.white.opacity(0.32))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                }
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(currentShape)
+                .onTapGesture {
+                    appState.expand()
+                }
+            } else {
+                HStack(spacing: 0) {
+                    leftIdleIndicator
+                        .frame(width: 44, alignment: .leading)
+
+                    Spacer(minLength: 0)
+
+                    rightIdleIndicator
+                        .frame(width: 44, alignment: .trailing)
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(currentShape)
+                .onTapGesture {
+                    appState.expand()
+                }
             }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(currentShape)
-            .onTapGesture {
-                appState.expand()
+        }
+    }
+
+    @ViewBuilder
+    private var mascotRightWingIndicator: some View {
+        let shouldAnimate = appState.isMediaAudioPlaying
+            && appState.isPanelVisible
+            && !appState.isScreenAsleep
+
+        if appState.pendingAgentCount > 0 {
+            HStack(spacing: 4) {
+                Text("\(min(appState.pendingAgentCount, 99))")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(NotchTheme.warningAmber)
+
+                if appState.isMediaPlaying {
+                    AudioWaveIndicatorView(
+                        isAnimating: shouldAnimate,
+                        barCount: 4,
+                        barWidth: 2.0,
+                        barSpacing: 2.0,
+                        minHeight: 4,
+                        maxHeight: 12
+                    )
+                }
+            }
+        } else if appState.isMediaPlaying {
+            AudioWaveIndicatorView(
+                isAnimating: shouldAnimate,
+                barCount: 7,
+                barWidth: 2.5,
+                barSpacing: 2.5,
+                minHeight: 4,
+                maxHeight: 15
+            )
+        } else {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .medium))
+                .foregroundColor(Color.white.opacity(0.30))
+        }
+    }
+
+    @ViewBuilder
+    private var mascotNonNotchedTrailingIndicator: some View {
+        let shouldAnimate = appState.isMediaAudioPlaying
+            && appState.isPanelVisible
+            && !appState.isScreenAsleep
+
+        HStack(spacing: 5) {
+            if appState.pendingAgentCount > 0 {
+                Text("\(min(appState.pendingAgentCount, 99))")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(NotchTheme.warningAmber)
+            }
+
+            if appState.isMediaPlaying {
+                AudioWaveIndicatorView(
+                    isAnimating: shouldAnimate,
+                    barCount: 5,
+                    barWidth: 2.0,
+                    barSpacing: 2.0,
+                    minHeight: 4,
+                    maxHeight: 11
+                )
             }
         }
     }
@@ -186,7 +365,7 @@ public struct NotchContainerView<
                     .foregroundColor(NotchTheme.warningAmber)
             }
         } else if appState.isMediaPlaying && appState.hasPhysicalNotch {
-            idleArtworkThumbnail
+            idleArtworkThumbnail()
         } else if appState.discordMentionCount > 0 {
             Circle()
                 .fill(NotchTheme.dangerRed)
@@ -201,29 +380,30 @@ public struct NotchContainerView<
     }
 
     @ViewBuilder
-    private var idleArtworkThumbnail: some View {
+    private func idleArtworkThumbnail(size: CGFloat = 22) -> some View {
+        let cornerRadius: CGFloat = 5
         if let nsImage = cachedArtworkImage {
             Image(nsImage: nsImage)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
-                .frame(width: 22, height: 22)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .stroke(Color.white.opacity(0.14), lineWidth: 0.5)
                 )
         } else {
             let accent = Color(hex: appState.activeMediaAccentHex ?? "#30D158")
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(accent.opacity(0.24))
-                .frame(width: 22, height: 22)
+                .frame(width: size, height: size)
                 .overlay(
                     Image(systemName: "music.note")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: max(9, size * 0.5), weight: .semibold))
                         .foregroundColor(accent)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .stroke(accent.opacity(0.35), lineWidth: 0.5)
                 )
         }
