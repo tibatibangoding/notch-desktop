@@ -385,6 +385,11 @@ public enum FormatRegistry {
     }
 
     public static func detectFormat(for url: URL) -> FileFormat? {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            return nil
+        }
+
         let lowerName = url.lastPathComponent.lowercased()
 
         if lowerName.hasSuffix(".tar.gz") || lowerName.hasSuffix(".tgz") {

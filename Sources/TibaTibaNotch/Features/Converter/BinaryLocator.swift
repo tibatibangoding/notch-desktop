@@ -81,6 +81,14 @@ public enum BinaryLocator {
         "python3"
     ]
 
+    private static let pathCache = BinaryPathCache()
+    private static let encodersCache = FFmpegEncodersCache()
+
+    public static func invalidateCache() {
+        pathCache.clear()
+        encodersCache.clear()
+    }
+
     public static func locate(_ name: String, customPaths: [String: String] = [:]) -> String? {
         if let resolved = locateSingle(name, customPaths: customPaths) {
             return resolved
@@ -92,6 +100,39 @@ public enum BinaryLocator {
         }
 
         return nil
+    }
+
+    static func ffmpegEncoders(
+        ffmpegPath: String,
+        registerProcess: (@Sendable (Process?) -> Void)? = nil
+    ) async -> Set<String> {
+        let modDate = (try? FileManager.default.attributesOfItem(atPath: ffmpegPath)[.modificationDate]) as? Date
+        let key = FFmpegEncodersCacheKey(ffmpegPath: ffmpegPath, modificationDate: modDate)
+        if let cached = encodersCache.get(key) {
+            return cached
+        }
+
+        guard let result = try? await ConverterProcessRunner.run(
+            executablePath: ffmpegPath,
+            arguments: ["-hide_banner", "-encoders"],
+            registerProcess: registerProcess
+        ), result.exitCode == 0 else {
+            return []
+        }
+
+        var encoders: Set<String> = []
+        let lines = (result.stdout + "\n" + result.stderr).split(separator: "\n")
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            // Format: " V..... libx264  description..."
+            let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
+            if parts.count >= 2 && parts[0].count == 6 {
+                encoders.insert(String(parts[1]))
+            }
+        }
+
+        encodersCache.set(encoders, for: key)
+        return encoders
     }
 
     public static func statuses(customPaths: [String: String] = [:]) -> [BinaryStatus] {
@@ -137,24 +178,130 @@ public enum BinaryLocator {
     }
 
     private static func locateSingle(_ name: String, customPaths: [String: String]) -> String? {
+        let key = BinaryCacheKey(name: name, customPaths: customPaths)
+        if let cached = pathCache.get(key) {
+            return cached
+        }
+
         let fm = FileManager.default
+        var resolved: String?
 
         if let rawCustom = customPaths[name]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawCustom.isEmpty {
             let expanded = NSString(string: rawCustom).expandingTildeInPath
-            if fm.isExecutableFile(atPath: expanded) {
-                return expanded
+            if isValidExecutable(at: expanded, fileManager: fm) {
+                resolved = expanded
             }
         }
 
-        for dir in searchDirectories {
-            let candidate = (dir as NSString).appendingPathComponent(name)
-            if fm.isExecutableFile(atPath: candidate) {
-                return candidate
+        if resolved == nil {
+            for dir in searchDirectories {
+                let candidate = (dir as NSString).appendingPathComponent(name)
+                if candidate == "/usr/bin/python3", !isDeveloperPythonInstalled(fileManager: fm) {
+                    continue
+                }
+                if isValidExecutable(at: candidate, fileManager: fm) {
+                    resolved = candidate
+                    break
+                }
             }
         }
 
-        return nil
+        pathCache.set(resolved, for: key)
+        return resolved
+    }
+
+    private static func isValidExecutable(at path: String, fileManager fm: FileManager) -> Bool {
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir),
+              !isDir.boolValue,
+              fm.isExecutableFile(atPath: path) else {
+            return false
+        }
+        return true
+    }
+
+    private static func isDeveloperPythonInstalled(fileManager fm: FileManager) -> Bool {
+        var candidates = [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+            "/Applications/Xcode-beta.app/Contents/Developer/usr/bin/python3"
+        ]
+        if let devDir = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !devDir.isEmpty {
+            candidates.insert((devDir as NSString).appendingPathComponent("usr/bin/python3"), at: 0)
+        }
+        if let linkTarget = try? fm.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link") {
+            let resolved = (linkTarget as NSString).appendingPathComponent("usr/bin/python3")
+            candidates.insert(resolved, at: 0)
+        }
+        return candidates.contains { isValidExecutable(at: $0, fileManager: fm) }
+    }
+}
+
+// MARK: - Thread-Safe Caches
+
+private struct BinaryCacheKey: Hashable, Sendable {
+    let name: String
+    let customPaths: [String: String]
+}
+
+private enum CachedBinaryPath: Sendable {
+    case found(String)
+    case missing
+}
+
+private final class BinaryPathCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [BinaryCacheKey: CachedBinaryPath] = [:]
+
+    func get(_ key: BinaryCacheKey) -> String?? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[key] else { return nil }
+        switch entry {
+        case let .found(path): return .some(path)
+        case .missing: return .some(nil)
+        }
+    }
+
+    func set(_ path: String?, for key: BinaryCacheKey) {
+        lock.lock()
+        entries[key] = path.map(CachedBinaryPath.found) ?? .missing
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
+private struct FFmpegEncodersCacheKey: Hashable, Sendable {
+    let ffmpegPath: String
+    let modificationDate: Date?
+}
+
+private final class FFmpegEncodersCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [FFmpegEncodersCacheKey: Set<String>] = [:]
+
+    func get(_ key: FFmpegEncodersCacheKey) -> Set<String>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]
+    }
+
+    func set(_ encoders: Set<String>, for key: FFmpegEncodersCacheKey) {
+        lock.lock()
+        entries[key] = encoders
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
     }
 }
 
@@ -167,6 +314,8 @@ struct ProcessResult: Sendable {
 }
 
 private final class DataAccumulator: @unchecked Sendable {
+    private static let maxCapturedBytes = 256 * 1024 // 256 KB rolling tail
+
     private let lock = NSLock()
     private var data = Data()
     private var lineBuffer = Data()
@@ -176,15 +325,34 @@ private final class DataAccumulator: @unchecked Sendable {
         var linesToEmit: [String] = []
 
         lock.lock()
-        data.append(chunk)
+        if chunk.count >= Self.maxCapturedBytes {
+            data = Data(chunk.suffix(Self.maxCapturedBytes))
+        } else {
+            data.append(chunk)
+            if data.count > Self.maxCapturedBytes {
+                data = Data(data.suffix(Self.maxCapturedBytes))
+            }
+        }
+
         if onLine != nil {
             lineBuffer.append(chunk)
-            while let range = lineBuffer.firstRange(of: Data([0x0A])) ?? lineBuffer.firstRange(of: Data([0x0D])) {
-                let lineData = lineBuffer.subdata(in: lineBuffer.startIndex..<range.lowerBound)
-                lineBuffer.removeSubrange(lineBuffer.startIndex..<range.upperBound)
-                if let line = String(data: lineData, encoding: .utf8), !line.isEmpty {
+            while let breakIndex = Self.nextLineBreakIndex(in: lineBuffer) {
+                let lineData = lineBuffer[lineBuffer.startIndex..<breakIndex]
+                var removeEnd = lineBuffer.index(after: breakIndex)
+                if lineBuffer[breakIndex] == 0x0D,
+                   removeEnd < lineBuffer.endIndex,
+                   lineBuffer[removeEnd] == 0x0A {
+                    removeEnd = lineBuffer.index(after: removeEnd)
+                }
+                let line = String(decoding: lineData, as: UTF8.self)
+                lineBuffer.removeSubrange(lineBuffer.startIndex..<removeEnd)
+                if !line.isEmpty {
                     linesToEmit.append(line)
                 }
+            }
+
+            if lineBuffer.count > Self.maxCapturedBytes {
+                lineBuffer = Data(lineBuffer.suffix(Self.maxCapturedBytes))
             }
         }
         lock.unlock()
@@ -201,7 +369,7 @@ private final class DataAccumulator: @unchecked Sendable {
         var remainder: String?
         lock.lock()
         if !lineBuffer.isEmpty {
-            remainder = String(data: lineBuffer, encoding: .utf8)
+            remainder = String(decoding: lineBuffer, as: UTF8.self)
             lineBuffer.removeAll()
         }
         lock.unlock()
@@ -213,36 +381,157 @@ private final class DataAccumulator: @unchecked Sendable {
     func string() -> String {
         lock.lock()
         defer { lock.unlock() }
-        return String(data: data, encoding: .utf8) ?? ""
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func nextLineBreakIndex(in buffer: Data) -> Data.Index? {
+        let lf = buffer.firstIndex(of: 0x0A)
+        let cr = buffer.firstIndex(of: 0x0D)
+        switch (lf, cr) {
+        case let (a?, b?):
+            return min(a, b)
+        case let (a?, nil):
+            return a
+        case let (nil, b?):
+            return b
+        case (nil, nil):
+            return nil
+        }
+    }
+}
+
+private final class PipeStreamState: @unchecked Sendable {
+    private let lock = NSLock()
+    private let handle: FileHandle
+    private var closed = false
+
+    init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    func readAvailableChunk() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return nil }
+        let chunk = handle.availableData
+        if chunk.isEmpty {
+            handle.readabilityHandler = nil
+            return nil
+        }
+        return chunk
+    }
+
+    func drainAndClose() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return Data() }
+        handle.readabilityHandler = nil
+        let remaining = (try? handle.readToEnd()) ?? Data()
+        try? handle.close()
+        closed = true
+        return remaining
+    }
+
+    func closeOnly() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        handle.readabilityHandler = nil
+        try? handle.close()
+        closed = true
     }
 }
 
 private final class ProcessBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var process: Process?
-    private var cancelled = false
+    private enum State {
+        case pending
+        case starting(Process)
+        case running(Process)
+        case finished
+    }
 
-    func set(_ process: Process?) {
-        let shouldTerminate: Bool
+    private let lock = NSLock()
+    private var state: State = .pending
+    private var cancelled = false
+    private var killWorkItem: DispatchWorkItem?
+
+    /// Transitions `pending` -> `starting(process)`. Returns `false` if already cancelled or finished.
+    func beginStarting(_ process: Process) -> Bool {
         lock.lock()
-        self.process = process
-        shouldTerminate = cancelled && process != nil
+        defer { lock.unlock() }
+        guard !cancelled, case .pending = state else {
+            return false
+        }
+        state = .starting(process)
+        return true
+    }
+
+    /// Transitions `starting(process)` -> `running(process)`.
+    /// If cancellation occurred while `process.run()` was executing, triggers SIGTERM + SIGKILL escalation.
+    func markRunning() {
+        let shouldTerminate: Bool
+        let proc: Process?
+        var workToSchedule: DispatchWorkItem?
+
+        lock.lock()
+        switch state {
+        case let .starting(current):
+            state = .running(current)
+            if cancelled {
+                shouldTerminate = true
+                proc = current
+                workToSchedule = makeKillEscalationLocked(for: current)
+            } else {
+                shouldTerminate = false
+                proc = nil
+            }
+        case .pending, .running, .finished:
+            shouldTerminate = false
+            proc = nil
+        }
         lock.unlock()
 
-        if shouldTerminate, let process = process, process.isRunning {
-            process.terminate()
+        if shouldTerminate, let proc = proc, proc.isRunning {
+            proc.terminate()
+        }
+        if let work = workToSchedule {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0, execute: work)
         }
     }
 
-    func cancel() {
-        let proc: Process?
+    /// Transitions any state -> `finished`, cancels any pending SIGKILL escalation, and returns whether cancelled.
+    func finish() -> Bool {
         lock.lock()
-        cancelled = true
-        proc = process
+        let wasCancelled = cancelled
+        let work = killWorkItem
+        killWorkItem = nil
+        state = .finished
         lock.unlock()
 
-        if let proc = proc, proc.isRunning {
+        work?.cancel()
+        return wasCancelled
+    }
+
+    func cancel() {
+        let procToTerminate: Process?
+        var workToSchedule: DispatchWorkItem?
+
+        lock.lock()
+        cancelled = true
+        switch state {
+        case let .running(proc):
+            procToTerminate = proc
+            workToSchedule = makeKillEscalationLocked(for: proc)
+        case .pending, .starting, .finished:
+            procToTerminate = nil
+        }
+        lock.unlock()
+
+        if let proc = procToTerminate, proc.isRunning {
             proc.terminate()
+        }
+        if let work = workToSchedule {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0, execute: work)
         }
     }
 
@@ -250,6 +539,29 @@ private final class ProcessBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return cancelled
+    }
+
+    private func makeKillEscalationLocked(for process: Process) -> DispatchWorkItem? {
+        guard killWorkItem == nil else { return nil }
+        let pid = process.processIdentifier
+        guard pid > 0 else { return nil }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            let stillRunning: Bool
+            self.lock.lock()
+            if case let .running(current) = self.state, current.processIdentifier == pid {
+                stillRunning = current.isRunning
+            } else {
+                stillRunning = false
+            }
+            self.lock.unlock()
+
+            if stillRunning {
+                kill(pid, SIGKILL)
+            }
+        }
+        killWorkItem = work
+        return work
     }
 }
 
@@ -268,9 +580,11 @@ enum ConverterProcessRunner {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                let resumeOnce = OnceResumer(continuation: continuation)
+
                 DispatchQueue.global(qos: .userInitiated).async {
-                    if box.isCancelled || Task.isCancelled {
-                        continuation.resume(throwing: ConverterError.cancelled)
+                    if box.isCancelled {
+                        resumeOnce.resume(throwing: ConverterError.cancelled)
                         return
                     }
 
@@ -290,49 +604,43 @@ enum ConverterProcessRunner {
                     process.standardError = stderrPipe
                     process.standardInput = FileHandle.nullDevice
 
+                    let stdoutReader = PipeStreamState(handle: stdoutPipe.fileHandleForReading)
+                    let stderrReader = PipeStreamState(handle: stderrPipe.fileHandleForReading)
+                    let stdoutWrite = stdoutPipe.fileHandleForWriting
+                    let stderrWrite = stderrPipe.fileHandleForWriting
+
                     let stdoutBuffer = DataAccumulator()
                     let stderrBuffer = DataAccumulator()
 
-                    stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                        let chunk = handle.availableData
-                        if chunk.isEmpty {
-                            handle.readabilityHandler = nil
-                            return
-                        }
+                    stdoutPipe.fileHandleForReading.readabilityHandler = { _ in
+                        guard let chunk = stdoutReader.readAvailableChunk() else { return }
                         stdoutBuffer.append(chunk, onLine: onStdoutLine)
                     }
 
-                    stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                        let chunk = handle.availableData
-                        if chunk.isEmpty {
-                            handle.readabilityHandler = nil
-                            return
-                        }
+                    stderrPipe.fileHandleForReading.readabilityHandler = { _ in
+                        guard let chunk = stderrReader.readAvailableChunk() else { return }
                         stderrBuffer.append(chunk)
                     }
 
-                    let resumeOnce = OnceResumer(continuation: continuation)
-
                     process.terminationHandler = { proc in
-                        stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                        stderrPipe.fileHandleForReading.readabilityHandler = nil
-
-                        // Drain any remaining bytes buffered in the pipes.
-                        let remainingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        let remainingOut = stdoutReader.drainAndClose()
                         if !remainingOut.isEmpty {
                             stdoutBuffer.append(remainingOut, onLine: onStdoutLine)
                         }
                         stdoutBuffer.flushRemainingLines(onLine: onStdoutLine)
 
-                        let remainingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        let remainingErr = stderrReader.drainAndClose()
                         if !remainingErr.isEmpty {
                             stderrBuffer.append(remainingErr)
                         }
 
-                        box.set(nil)
+                        try? stdoutWrite.close()
+                        try? stderrWrite.close()
+
+                        let wasCancelled = box.finish()
                         registerProcess?(nil)
 
-                        if box.isCancelled || Task.isCancelled {
+                        if wasCancelled {
                             resumeOnce.resume(throwing: ConverterError.cancelled)
                             return
                         }
@@ -345,17 +653,28 @@ enum ConverterProcessRunner {
                         resumeOnce.resume(returning: result)
                     }
 
+                    guard box.beginStarting(process) else {
+                        stdoutReader.closeOnly()
+                        stderrReader.closeOnly()
+                        try? stdoutWrite.close()
+                        try? stderrWrite.close()
+                        _ = box.finish()
+                        resumeOnce.resume(throwing: ConverterError.cancelled)
+                        return
+                    }
+
                     do {
-                        box.set(process)
-                        registerProcess?(process)
                         try process.run()
-                        if box.isCancelled && process.isRunning {
-                            process.terminate()
-                        }
+                        try? stdoutWrite.close()
+                        try? stderrWrite.close()
+                        registerProcess?(process)
+                        box.markRunning()
                     } catch {
-                        stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                        stderrPipe.fileHandleForReading.readabilityHandler = nil
-                        box.set(nil)
+                        stdoutReader.closeOnly()
+                        stderrReader.closeOnly()
+                        try? stdoutWrite.close()
+                        try? stderrWrite.close()
+                        _ = box.finish()
                         registerProcess?(nil)
                         resumeOnce.resume(throwing: error)
                     }
