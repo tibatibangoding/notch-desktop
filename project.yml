@@ -1,0 +1,76 @@
+name: TibaTibaNotch
+options:
+  bundleIdPrefix: com.tibatibangoding
+  deploymentTarget:
+    macOS: "12.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: "12.0"
+    SWIFT_VERSION: "6.0"
+
+targets:
+  TibaTibaNotch:
+    type: application
+    platform: macOS
+    deploymentTarget: "12.0"
+    sources:
+      - path: Sources/TibaTibaNotch
+      - path: Resources/Assets.xcassets
+      - path: Resources/Hooks
+        type: folder
+        buildPhase: resources
+      - path: CompanionExtension/ytmusic-bridge
+        type: folder
+        buildPhase: resources
+      - path: CompanionExtension/ytmusic-bridge-firefox
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tibatibangoding.tibatibanotch
+        PRODUCT_NAME: TibaTibaNotch
+        MACOSX_DEPLOYMENT_TARGET: "12.0"
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_REQUIRED: NO
+        INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/TibaTibaNotch.entitlements
+        COMBINE_HIDPI_IMAGES: YES
+        ENABLE_HARDENED_RUNTIME: NO
+      configs:
+        Release:
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: NO
+    dependencies:
+      - sdk: AppKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: Network.framework
+      - sdk: WebKit.framework
+      - sdk: Carbon.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: PDFKit.framework
+      - sdk: CoreImage.framework
+      - sdk: ImageIO.framework
+      - sdk: CryptoKit.framework
+      - sdk: ServiceManagement.framework
+
+  TibaTibaNotchTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "12.0"
+    sources:
+      - path: Tests/TibaTibaNotchTests
+    dependencies:
+      - target: TibaTibaNotch
+    settings:
+      base:
+        MACOSX_DEPLOYMENT_TARGET: "12.0"
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_REQUIRED: NO
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/TibaTibaNotch.app/Contents/MacOS/TibaTibaNotch"
+        BUNDLE_LOADER: "$(TEST_HOST)"
