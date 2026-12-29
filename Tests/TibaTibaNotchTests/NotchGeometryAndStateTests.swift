@@ -48,8 +48,8 @@ final class NotchGeometryAndStateTests: XCTestCase {
         XCTAssertEqual(expandedStandardFrame.midX, screenFrame.midX, accuracy: 0.5)
 
         let expandedDiscordFrame = NotchGeometry.panelFrame(for: .expandedDiscord, metrics: metrics)
-        XCTAssertEqual(expandedDiscordFrame.width, 640, accuracy: 0.001)
-        XCTAssertEqual(expandedDiscordFrame.height, 397, accuracy: 0.001)
+        XCTAssertEqual(expandedDiscordFrame.width, 1140, accuracy: 0.001)
+        XCTAssertEqual(expandedDiscordFrame.height, 637, accuracy: 0.001)
         XCTAssertEqual(expandedDiscordFrame.maxY, 982, accuracy: 0.001)
         XCTAssertEqual(expandedDiscordFrame.midX, screenFrame.midX, accuracy: 0.5)
 
@@ -115,7 +115,7 @@ final class NotchGeometryAndStateTests: XCTestCase {
             (.idle, CGSize(width: 200, height: 32), false),
             (.compactPill, CGSize(width: 340, height: 36), false),
             (.expandedStandard, CGSize(width: 540, height: 240), true),
-            (.expandedDiscord, CGSize(width: 640, height: 360), true),
+            (.expandedDiscord, CGSize(width: 1140, height: 600), true),
             (.dropZone, CGSize(width: 420, height: 150), false)
         ]
 
@@ -201,10 +201,10 @@ final class NotchGeometryAndStateTests: XCTestCase {
             XCTAssertEqual(state.selectedTab, tab)
         }
 
-        // Switching to Discord while expanded promotes to expandedDiscord (640x360)
+        // Switching to Discord while expanded promotes to expandedDiscord (1140x600)
         state.selectTab(.discord)
         XCTAssertEqual(state.notchState, .expandedDiscord)
-        XCTAssertEqual(state.notchState.referenceSize, CGSize(width: 640, height: 360))
+        XCTAssertEqual(state.notchState.referenceSize, CGSize(width: 1140, height: 600))
 
         // Switching back to Agents shrinks to expandedStandard (540x240)
         state.selectTab(.agents)

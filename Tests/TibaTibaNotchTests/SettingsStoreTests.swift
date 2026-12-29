@@ -61,6 +61,8 @@ final class SettingsStoreTests: XCTestCase {
         // Discord
         store.settings.discordNotificationLevel = .all
         store.settings.discordIdleSuspendMinutes = 25
+        store.settings.discordWebZoom = 0.90
+        store.settings.discordRouteVoiceToDesktop = false
         store.settings.discordClientId = "1234567890"
         store.settings.discordClientSecret = "super-secret"
         store.settings.discordRedirectURI = "http://127.0.0.1:8080/callback"
@@ -101,6 +103,8 @@ final class SettingsStoreTests: XCTestCase {
         // Discord
         XCTAssertEqual(reloaded.settings.discordNotificationLevel, expected.discordNotificationLevel)
         XCTAssertEqual(reloaded.settings.discordIdleSuspendMinutes, expected.discordIdleSuspendMinutes)
+        XCTAssertEqual(reloaded.settings.discordWebZoom, expected.discordWebZoom, accuracy: 0.0001)
+        XCTAssertEqual(reloaded.settings.discordRouteVoiceToDesktop, expected.discordRouteVoiceToDesktop)
         XCTAssertEqual(reloaded.settings.discordClientId, expected.discordClientId)
         XCTAssertEqual(reloaded.settings.discordClientSecret, expected.discordClientSecret)
         XCTAssertEqual(reloaded.settings.discordRedirectURI, expected.discordRedirectURI)
@@ -132,6 +136,8 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(decoded.hoverDelayMs, 320)
         XCTAssertEqual(decoded.discordNotificationLevel, .all)
         XCTAssertEqual(decoded.discordIdleSuspendMinutes, 15)
+        XCTAssertEqual(decoded.discordWebZoom, 0.75, accuracy: 0.0001)
+        XCTAssertTrue(decoded.discordRouteVoiceToDesktop)
         XCTAssertEqual(decoded.discordClientId, "")
         XCTAssertEqual(decoded.discordClientSecret, "")
         XCTAssertEqual(decoded.discordRedirectURI, "http://127.0.0.1")

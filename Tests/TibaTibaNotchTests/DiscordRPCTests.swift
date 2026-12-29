@@ -2275,6 +2275,335 @@ final class DiscordRPCTests: XCTestCase {
         XCTAssertEqual(organized.channels.map(\.id), ["ch-1", "th-orphan", "vc-1"])
     }
 
+    func testDiscordOLEDStyleUnreadParsing() {
+        let three = DiscordOLEDStyle.parseUnreadFromTitle("(3) Discord | #general")
+        XCTAssertEqual(three.mentionCount, 3)
+        XCTAssertTrue(three.hasUnread)
+
+        let ninetyNinePlus = DiscordOLEDStyle.parseUnreadFromTitle("(99+) Discord")
+        XCTAssertEqual(ninetyNinePlus.mentionCount, 99)
+        XCTAssertTrue(ninetyNinePlus.hasUnread)
+
+        let bullet = DiscordOLEDStyle.parseUnreadFromTitle("• Discord | #general")
+        XCTAssertEqual(bullet.mentionCount, 0)
+        XCTAssertTrue(bullet.hasUnread)
+
+        let solidDot = DiscordOLEDStyle.parseUnreadFromTitle("● Discord")
+        XCTAssertEqual(solidDot.mentionCount, 0)
+        XCTAssertTrue(solidDot.hasUnread)
+
+        let clean = DiscordOLEDStyle.parseUnreadFromTitle("Discord | #general")
+        XCTAssertEqual(clean.mentionCount, 0)
+        XCTAssertFalse(clean.hasUnread)
+
+        let empty = DiscordOLEDStyle.parseUnreadFromTitle("")
+        XCTAssertEqual(empty.mentionCount, 0)
+        XCTAssertFalse(empty.hasUnread)
+    }
+
+    func testDiscordOLEDStyleExternalURLRouting() throws {
+        let cases: [(String, Bool)] = [
+            ("https://github.com/foo", true),
+            ("https://cdn.discordapp.com/attachments/1/2/photo.png", true),
+            ("https://media.discordapp.net/attachments/1/2/video.mp4", true),
+            ("https://discord.com/channels/1/2", false),
+            ("https://ptb.discord.com/login", false),
+            ("https://hcaptcha.com/challenge", false),
+            ("https://challenges.cloudflare.com/turnstile", false),
+            ("https://accounts.google.com/o/oauth2/auth", false),
+            ("about:blank", false),
+            ("blob:https://discord.com/abc", false)
+        ]
+
+        for (raw, expectedExternal) in cases {
+            let url = try XCTUnwrap(URL(string: raw), "Invalid URL: \(raw)")
+            XCTAssertEqual(
+                DiscordOLEDStyle.shouldOpenExternally(url),
+                expectedExternal,
+                "Unexpected shouldOpenExternally for \(raw)"
+            )
+        }
+    }
+
+    func testDiscordOLEDStyleZoomClampingAndScriptInvariants() {
+        XCTAssertEqual(DiscordOLEDStyle.defaultZoom, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(DiscordOLEDStyle.clampedZoom(0.2), 0.65, accuracy: 0.0001)
+        XCTAssertEqual(DiscordOLEDStyle.clampedZoom(1.0), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(DiscordOLEDStyle.clampedZoom(.nan), 0.75, accuracy: 0.0001)
+        XCTAssertEqual(DiscordOLEDStyle.clampedZoom(2.0), 1.05, accuracy: 0.0001)
+
+        XCTAssertTrue(DiscordOLEDStyle.oledCSS.contains("#000000"))
+        XCTAssertTrue(DiscordOLEDStyle.oledCSS.contains(":root:not(.theme-light)"))
+        XCTAssertTrue(DiscordOLEDStyle.oledCSS.contains("[class*=\"folderButtonInner_\"]"))
+        XCTAssertTrue(DiscordOLEDStyle.oledCSS.contains("position: static !important;"))
+        XCTAssertTrue(DiscordOLEDStyle.oledCSS.contains("[class*=\"folderPreviewGuildIcon_\"]"))
+        XCTAssertTrue(DiscordOLEDStyle.oledCSS.contains("[class*=\"folderButtonContent_\"]"))
+        XCTAssertTrue(DiscordOLEDStyle.oledCSS.contains("transform: none !important;"))
+        XCTAssertTrue(
+            DiscordOLEDStyle.oledCSS.contains(
+                "[class*=\"folderGroup_\"]:not([class*=\"isExpanded_\"]) [class*=\"folderIconWrapper_\"]"
+            )
+        )
+        XCTAssertTrue(
+            DiscordOLEDStyle.oledCSS.contains(
+                "[class*=\"folderGroup_\"][class*=\"isExpanded_\"] [class*=\"folderPreviewWrapper_\"]"
+            )
+        )
+        XCTAssertTrue(DiscordOLEDStyle.oledCSS.contains("[class*=\"acronym_\"]"))
+        XCTAssertFalse(
+            DiscordOLEDStyle.oledCSS.contains("foreignObject"),
+            "OLED CSS must not scale svg foreignObject children"
+        )
+        XCTAssertFalse(
+            DiscordOLEDStyle.oledCSS.contains("--guildbar-avatar-size"),
+            "OLED CSS must not override Visual Refresh --guildbar-avatar-size"
+        )
+        XCTAssertTrue(DiscordOLEDStyle.bridgeScript.contains("ttn-discord-oled"))
+        XCTAssertTrue(DiscordOLEDStyle.bridgeScript.contains("window.__ttnDiscordBridgeInstalled"))
+        XCTAssertTrue(DiscordOLEDStyle.bridgeScript.contains("ttnDiscord"))
+        XCTAssertTrue(DiscordOLEDStyle.bridgeScript.contains("pushState"))
+        XCTAssertTrue(DiscordOLEDStyle.bridgeScript.contains("popstate"))
+        XCTAssertFalse(
+            DiscordOLEDStyle.oledCSS.contains("#app-mount { display: none"),
+            "OLED CSS must never hide #app-mount"
+        )
+        XCTAssertFalse(
+            DiscordOLEDStyle.oledCSS.contains("#app-mount{display:none"),
+            "OLED CSS must never hide #app-mount"
+        )
+    }
+
+    func testDiscordOLEDStyleDesktopDeepLinkURL() throws {
+        let validCases: [(String, String)] = [
+            (
+                "https://discord.com/channels/123456/789012",
+                "discord://discord.com/channels/123456/789012"
+            ),
+            (
+                "https://discord.com/channels/123456/789012/345678",
+                "discord://discord.com/channels/123456/789012/345678"
+            ),
+            (
+                "https://discord.com/channels/123456",
+                "discord://discord.com/channels/123456"
+            ),
+            (
+                "https://discord.com/channels/@me/987654",
+                "discord://discord.com/channels/@me/987654"
+            ),
+            (
+                "https://discord.com/channels/@me",
+                "discord://discord.com/channels/@me"
+            ),
+            (
+                "https://ptb.discord.com/channels/111/222",
+                "discord://discord.com/channels/111/222"
+            ),
+            (
+                "https://canary.discord.com/channels/@me/333",
+                "discord://discord.com/channels/@me/333"
+            ),
+            (
+                "https://discordapp.com/channels/444/555",
+                "discord://discord.com/channels/444/555"
+            )
+        ]
+
+        for (raw, expected) in validCases {
+            let webURL = try XCTUnwrap(URL(string: raw), "Invalid URL: \(raw)")
+            XCTAssertEqual(
+                DiscordOLEDStyle.desktopDeepLinkURL(from: webURL)?.absoluteString,
+                expected,
+                "Unexpected desktopDeepLinkURL for \(raw)"
+            )
+        }
+
+        let invalidCases: [String] = [
+            "https://discord.com/login",
+            "https://discord.com/register",
+            "https://github.com/foo/bar",
+            "https://cdn.discordapp.com/channels/123/456",
+            "https://discord.com/channels/notdigits/456",
+            "https://discord.com/channels/@me/notdigits",
+            "ftp://discord.com/channels/123/456"
+        ]
+
+        for raw in invalidCases {
+            let webURL = try XCTUnwrap(URL(string: raw), "Invalid URL: \(raw)")
+            XCTAssertNil(
+                DiscordOLEDStyle.desktopDeepLinkURL(from: webURL),
+                "Expected nil desktopDeepLinkURL for \(raw)"
+            )
+        }
+
+        XCTAssertNil(DiscordOLEDStyle.desktopDeepLinkURL(from: nil))
+    }
+
+    func testDiscordOLEDStyleParseActiveLocation() throws {
+        // Server + channel
+        let serverChannelURL = try XCTUnwrap(URL(string: "https://discord.com/channels/111/222"))
+        let serverChannel = DiscordOLEDStyle.parseActiveLocation(
+            title: "Discord | #general | VENTURO",
+            url: serverChannelURL
+        )
+        XCTAssertEqual(serverChannel.guildId, "111")
+        XCTAssertEqual(serverChannel.channelId, "222")
+        XCTAssertEqual(serverChannel.serverName, "VENTURO")
+        XCTAssertEqual(serverChannel.channelName, "#general")
+        XCTAssertEqual(
+            serverChannel.deepLinkURL?.absoluteString,
+            "discord://discord.com/channels/111/222"
+        )
+        XCTAssertTrue(serverChannel.hasDisplayLabel)
+        XCTAssertEqual(serverChannel.tooltipText, "Open VENTURO (#general) in Discord Desktop")
+
+        // Unread prefix (3)
+        let unreadCount = DiscordOLEDStyle.parseActiveLocation(
+            title: "(3) Discord | #general | VENTURO",
+            url: serverChannelURL
+        )
+        XCTAssertEqual(unreadCount.serverName, "VENTURO")
+        XCTAssertEqual(unreadCount.channelName, "#general")
+
+        // Unread prefix •
+        let unreadBullet = DiscordOLEDStyle.parseActiveLocation(
+            title: "• Discord | #general | VENTURO",
+            url: serverChannelURL
+        )
+        XCTAssertEqual(unreadBullet.serverName, "VENTURO")
+        XCTAssertEqual(unreadBullet.channelName, "#general")
+
+        // Unread prefix ● and (99+)
+        let unreadDot = DiscordOLEDStyle.parseActiveLocation(
+            title: "● Discord | #general | VENTURO",
+            url: serverChannelURL
+        )
+        XCTAssertEqual(unreadDot.serverName, "VENTURO")
+        XCTAssertEqual(unreadDot.channelName, "#general")
+
+        let unreadPlus = DiscordOLEDStyle.parseActiveLocation(
+            title: "(99+) Discord | #general | VENTURO",
+            url: serverChannelURL
+        )
+        XCTAssertEqual(unreadPlus.serverName, "VENTURO")
+        XCTAssertEqual(unreadPlus.channelName, "#general")
+
+        // Channel name containing raw pipe without surrounding spaces
+        let pipedChannel = DiscordOLEDStyle.parseActiveLocation(
+            title: "Discord | #💬|ngobrol | Mabar",
+            url: try XCTUnwrap(URL(string: "https://discord.com/channels/333/444"))
+        )
+        XCTAssertEqual(pipedChannel.serverName, "Mabar")
+        XCTAssertEqual(pipedChannel.channelName, "#💬|ngobrol")
+        XCTAssertEqual(pipedChannel.tooltipText, "Open Mabar (#💬|ngobrol) in Discord Desktop")
+
+        // Thread title
+        let thread = DiscordOLEDStyle.parseActiveLocation(
+            title: "Discord | Review Code Webhook🚣 | VENTURO",
+            url: try XCTUnwrap(URL(string: "https://discord.com/channels/111/555"))
+        )
+        XCTAssertEqual(thread.serverName, "VENTURO")
+        XCTAssertEqual(thread.channelName, "Review Code Webhook🚣")
+
+        // Single-segment server root
+        let serverOnly = DiscordOLEDStyle.parseActiveLocation(
+            title: "Discord | VENTURO",
+            url: try XCTUnwrap(URL(string: "https://discord.com/channels/111"))
+        )
+        XCTAssertEqual(serverOnly.guildId, "111")
+        XCTAssertNil(serverOnly.channelId)
+        XCTAssertEqual(serverOnly.serverName, "VENTURO")
+        XCTAssertNil(serverOnly.channelName)
+        XCTAssertEqual(serverOnly.tooltipText, "Open VENTURO in Discord Desktop")
+
+        // DM
+        let dm = DiscordOLEDStyle.parseActiveLocation(
+            title: "Discord | @Naufal",
+            url: try XCTUnwrap(URL(string: "https://discord.com/channels/@me/666"))
+        )
+        XCTAssertEqual(dm.guildId, "@me")
+        XCTAssertEqual(dm.channelId, "666")
+        XCTAssertNil(dm.serverName)
+        XCTAssertEqual(dm.channelName, "@Naufal")
+        XCTAssertEqual(
+            dm.deepLinkURL?.absoluteString,
+            "discord://discord.com/channels/@me/666"
+        )
+        XCTAssertEqual(dm.tooltipText, "Open @Naufal in Discord Desktop")
+
+        // Friends (@me home)
+        let friends = DiscordOLEDStyle.parseActiveLocation(
+            title: "Discord | Friends",
+            url: try XCTUnwrap(URL(string: "https://discord.com/channels/@me"))
+        )
+        XCTAssertEqual(friends.guildId, "@me")
+        XCTAssertNil(friends.channelId)
+        XCTAssertNil(friends.serverName)
+        XCTAssertEqual(friends.channelName, "Friends")
+        XCTAssertEqual(friends.deepLinkURL?.absoluteString, "discord://discord.com/channels/@me")
+
+        // Login page
+        let login = DiscordOLEDStyle.parseActiveLocation(
+            title: "Discord",
+            url: try XCTUnwrap(URL(string: "https://discord.com/login"))
+        )
+        XCTAssertNil(login.guildId)
+        XCTAssertNil(login.channelId)
+        XCTAssertNil(login.serverName)
+        XCTAssertNil(login.channelName)
+        XCTAssertNil(login.deepLinkURL)
+        XCTAssertFalse(login.hasDisplayLabel)
+        XCTAssertEqual(login.tooltipText, "Open Discord Desktop")
+    }
+
+    func testDiscordOLEDStyleShouldGrantMediaCapture() {
+        XCTAssertTrue(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "discord.com"))
+        XCTAssertTrue(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "ptb.discord.com"))
+        XCTAssertTrue(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "discordapp.com"))
+        XCTAssertTrue(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "  Canary.Discord.com  "))
+
+        XCTAssertFalse(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "cdn.discordapp.com"))
+        XCTAssertFalse(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "media.discordapp.net"))
+        XCTAssertFalse(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "evil-discord.com"))
+        XCTAssertFalse(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "github.com"))
+        XCTAssertFalse(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: ""))
+        XCTAssertFalse(DiscordOLEDStyle.shouldGrantMediaCapture(forHost: "   "))
+    }
+
+    func testDiscordOLEDStyleBridgeScriptIncludesInVoiceDetection() {
+        let script = DiscordOLEDStyle.bridgeScript
+        XCTAssertTrue(script.contains("button[aria-label=\"Disconnect\"]"))
+        XCTAssertTrue(script.contains("inVoice: inVoice"))
+        XCTAssertTrue(script.contains("lastInVoice"))
+    }
+
+    func testDiscordOLEDStyleDesktopVoiceConfigScriptAndBridgeGuards() {
+        let enabledScript = DiscordOLEDStyle.desktopVoiceConfigScript(
+            enabled: true,
+            voiceChannelIds: [" 300 ", "100", "abc", "", "200", "100", "12a3", "  "]
+        )
+        XCTAssertEqual(
+            enabledScript,
+            "window.__ttnUpdateDesktopVoiceConfig && window.__ttnUpdateDesktopVoiceConfig(true, [\"100\",\"200\",\"300\"]);"
+        )
+
+        let disabledScript = DiscordOLEDStyle.desktopVoiceConfigScript(
+            enabled: false,
+            voiceChannelIds: []
+        )
+        XCTAssertEqual(
+            disabledScript,
+            "window.__ttnUpdateDesktopVoiceConfig && window.__ttnUpdateDesktopVoiceConfig(false, []);"
+        )
+
+        let bridge = DiscordOLEDStyle.bridgeScript
+        XCTAssertTrue(bridge.contains("__ttnUpdateDesktopVoiceConfig"))
+        XCTAssertTrue(bridge.contains("joinDesktopVoice"))
+        XCTAssertTrue(bridge.contains("channels___"))
+        XCTAssertTrue(bridge.contains("Open Chat"))
+        XCTAssertTrue(bridge.contains("innerBtn !== el && el.contains(innerBtn)"))
+    }
+
     private func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
         let base = data.startIndex + offset
         let b0 = UInt32(data[base])
