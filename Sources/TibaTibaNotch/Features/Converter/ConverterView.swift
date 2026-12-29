@@ -7,6 +7,7 @@ public struct ConverterView: View {
 
     @State private var isDropTargeted: Bool = false
     @State private var copiedJobID: UUID?
+    @State private var cachedStagedIcons: [URL: String] = [:]
 
     public init(manager: ConverterManager) {
         self.manager = manager
@@ -27,6 +28,12 @@ public struct ConverterView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onAppear {
+            syncStagedIconCache(for: manager.stagedURLs)
+        }
+        .onChange(of: manager.stagedURLs) { urls in
+            syncStagedIconCache(for: urls)
+        }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
         }
@@ -140,9 +147,9 @@ public struct ConverterView: View {
     }
 
     private func stagedFileChip(_ url: URL) -> some View {
-        let detected = FormatRegistry.detectFormat(for: url)
+        let iconName = cachedStagedIcons[url] ?? "doc.fill"
         return HStack(spacing: 4) {
-            Image(systemName: detected?.category.iconName ?? "doc.fill")
+            Image(systemName: iconName)
                 .font(.system(size: 9, weight: .medium))
                 .foregroundColor(NotchTheme.accentBlue)
 
@@ -317,7 +324,7 @@ public struct ConverterView: View {
             .padding(.horizontal, 2)
 
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: 4) {
+                LazyVStack(spacing: 4) {
                     ForEach(manager.jobs) { job in
                         jobRow(job)
                     }
@@ -525,6 +532,15 @@ public struct ConverterView: View {
         }
     }
 
+    private func syncStagedIconCache(for urls: [URL]) {
+        let urlSet = Set(urls)
+        var updated = cachedStagedIcons.filter { urlSet.contains($0.key) }
+        for url in urls where updated[url] == nil {
+            updated[url] = FormatRegistry.detectFormat(for: url)?.category.iconName ?? "doc.fill"
+        }
+        cachedStagedIcons = updated
+    }
+
     private func openFilePicker() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -532,8 +548,13 @@ public struct ConverterView: View {
         panel.allowsMultipleSelection = true
         panel.title = "Select files to convert"
         panel.prompt = "Add"
-        if panel.runModal() == .OK {
-            manager.stageFiles(panel.urls)
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            guard response == .OK else { return }
+            let urls = panel.urls
+            Task { @MainActor in
+                manager.stageFiles(urls)
+            }
         }
     }
 
@@ -542,70 +563,39 @@ public struct ConverterView: View {
         let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(typeIdentifier) }
         guard !matching.isEmpty else { return false }
 
-        let group = DispatchGroup()
-        let collector = ConverterURLCollector()
+        actor DropBatch {
+            private var urls: [URL] = []
+            private var remaining: Int
 
-        for provider in matching {
-            group.enter()
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                if let url = ConverterDropURLParser.extractURL(from: item) {
-                    collector.append(url)
+            init(count: Int) {
+                self.remaining = count
+            }
+
+            func record(_ url: URL?) -> [URL]? {
+                if let url = url {
+                    urls.append(url)
                 }
-                group.leave()
+                remaining -= 1
+                return remaining == 0 ? urls : nil
             }
         }
 
-        group.notify(queue: .main) {
-            let urls = collector.snapshot()
-            guard !urls.isEmpty else { return }
-            Task { @MainActor in
-                manager.stageFiles(urls)
+        let batch = DropBatch(count: matching.count)
+        let manager = self.manager
+
+        for provider in matching {
+            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
+                let url = DropURLParser.extractFileURL(from: item)
+                Task {
+                    if let completed = await batch.record(url), !completed.isEmpty {
+                        await MainActor.run {
+                            manager.stageFiles(completed)
+                        }
+                    }
+                }
             }
         }
         return true
     }
 
-}
-
-private enum ConverterDropURLParser {
-    static func extractURL(from item: NSSecureCoding?) -> URL? {
-        if let url = item as? URL {
-            return url
-        }
-        if let nsURL = item as? NSURL {
-            return nsURL as URL
-        }
-        if let data = item as? Data,
-           let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty {
-            if let url = URL(string: raw), url.isFileURL {
-                return url
-            }
-            return URL(fileURLWithPath: raw)
-        }
-        if let string = item as? String, !string.isEmpty {
-            if let url = URL(string: string), url.isFileURL {
-                return url
-            }
-            return URL(fileURLWithPath: string)
-        }
-        return nil
-    }
-}
-
-private final class ConverterURLCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var urls: [URL] = []
-
-    func append(_ url: URL) {
-        lock.lock()
-        urls.append(url)
-        lock.unlock()
-    }
-
-    func snapshot() -> [URL] {
-        lock.lock()
-        defer { lock.unlock() }
-        return urls
-    }
 }

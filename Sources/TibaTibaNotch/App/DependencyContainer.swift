@@ -52,7 +52,6 @@ public final class DependencyContainer {
             appState: resolvedAppState,
             settingsStore: resolvedSettingsStore
         )
-        discord.voiceOnlySessionMode = true
         discordWeb.attachDesktopVoiceRPC(discord)
         let converter = ConverterManager(settingsStore: resolvedSettingsStore)
         let updates = UpdateCheckerService()
@@ -75,7 +74,6 @@ public final class DependencyContainer {
                     webManager: discordWeb,
                     manager: discord,
                     appState: resolvedAppState,
-                    settingsStore: resolvedSettingsStore,
                     onOpenSettings: {
                         openDiscordSettings?()
                     }
@@ -126,7 +124,6 @@ public final class DependencyContainer {
         }
 
         wireCallbacks()
-        bindHookServerHandlers()
         observeSettings()
     }
 
@@ -154,10 +151,13 @@ public final class DependencyContainer {
 
         globalHotkeyManager.unregister()
         mediaManager.stop()
+        converterManager.shutdown()
         discordWebManager.teardown()
         discordManager.teardown()
         notchWindowController.teardown()
+        settingsWindowController.close()
         agentQueueManager.stopServer()
+        settingsStore.flush()
     }
 
     public func openSettings(tab: SettingsTab? = nil) {

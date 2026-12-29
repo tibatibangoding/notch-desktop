@@ -6,6 +6,7 @@ struct ConverterSettingsTab: View {
     @ObservedObject var converterManager: ConverterManager
 
     @State private var copiedHintID: String? = nil
+    @State private var binaryRefreshTask: Task<Void, Never>? = nil
 
     private static let overridableBinaries = ["ffmpeg", "pandoc", "7zz", "magick"]
     private static let defaultOutputFolder = "~/Downloads/TibaTibaNotch"
@@ -125,6 +126,7 @@ struct ConverterSettingsTab: View {
                     Spacer()
 
                     Button("Refresh") {
+                        BinaryLocator.invalidateCache()
                         converterManager.refreshBinaryStatuses()
                     }
                     .buttonStyle(.bordered)
@@ -145,6 +147,10 @@ struct ConverterSettingsTab: View {
         }
         .onAppear {
             converterManager.refreshBinaryStatuses()
+        }
+        .onDisappear {
+            binaryRefreshTask?.cancel()
+            binaryRefreshTask = nil
         }
     }
 
@@ -244,9 +250,17 @@ struct ConverterSettingsTab: View {
         )
     }
 
-    private func setBinaryPath(_ path: String, for name: String) {
+    private func setBinaryPath(_ path: String, for name: String, debounce: Bool = true) {
         settingsStore.settings.customBinaryPaths[name] = path
-        converterManager.refreshBinaryStatuses()
+        binaryRefreshTask?.cancel()
+        binaryRefreshTask = Task { @MainActor in
+            if debounce {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            BinaryLocator.invalidateCache()
+            converterManager.refreshBinaryStatuses()
+        }
     }
 
     private func chooseOutputFolder() {
@@ -283,7 +297,7 @@ struct ConverterSettingsTab: View {
         }
 
         if panel.runModal() == .OK, let url = panel.url {
-            setBinaryPath(url.path, for: name)
+            setBinaryPath(url.path, for: name, debounce: false)
         }
     }
 

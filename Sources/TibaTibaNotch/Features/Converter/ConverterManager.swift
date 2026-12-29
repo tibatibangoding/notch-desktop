@@ -14,15 +14,63 @@ public final class ConverterManager: ObservableObject {
 
     private let settingsStore: SettingsStore
     private let maxConcurrentJobs = 3
+    private let maxFinishedJobs = 100
     private var runningTasks: [UUID: Task<Void, Never>] = [:]
+    private var runningTaskTokens: [UUID: UUID] = [:]
     private var pendingQueue: [UUID] = []
+    private var reservedOutputPaths: Set<String> = []
+    private var jobOutputPaths: [UUID: String] = [:]
+    private var lastProgressUpdates: [UUID: (value: Double, time: CFAbsoluteTime)] = [:]
     private var binaryStatusTask: Task<Void, Never>?
+    private var cancellables: Set<AnyCancellable> = []
     private let processRegistry = ActiveProcessRegistry()
 
     public init(settingsStore: SettingsStore) {
         self.settingsStore = settingsStore
         self.selectedPreset = settingsStore.settings.defaultQualityPreset
+
+        settingsStore.$settings
+            .map(\.defaultQualityPreset)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] preset in
+                self?.selectedPreset = preset
+            }
+            .store(in: &cancellables)
+
         refreshBinaryStatuses()
+    }
+
+    public func shutdown() {
+        binaryStatusTask?.cancel()
+        binaryStatusTask = nil
+        cancellables.removeAll()
+
+        let activeIDs = Set(runningTasks.keys).union(pendingQueue)
+        pendingQueue.removeAll()
+
+        processRegistry.terminateAll()
+        for (_, task) in runningTasks {
+            task.cancel()
+        }
+        runningTasks.removeAll()
+        runningTaskTokens.removeAll()
+        reservedOutputPaths.removeAll()
+        jobOutputPaths.removeAll()
+        lastProgressUpdates.removeAll()
+
+        for id in activeIDs {
+            if let index = jobs.firstIndex(where: { $0.id == id }) {
+                switch jobs[index].status {
+                case .pending, .running:
+                    jobs[index].status = .cancelled
+                case .completed, .failed, .cancelled:
+                    break
+                }
+            }
+        }
+
+        updateConvertingState()
     }
 
     // MARK: - Staging
@@ -94,6 +142,11 @@ public final class ConverterManager: ObservableObject {
         processRegistry.terminate(for: id)
         runningTasks[id]?.cancel()
         runningTasks.removeValue(forKey: id)
+        runningTaskTokens.removeValue(forKey: id)
+        lastProgressUpdates.removeValue(forKey: id)
+        if let reserved = jobOutputPaths.removeValue(forKey: id) {
+            reservedOutputPaths.remove(reserved)
+        }
 
         if let index = jobs.firstIndex(where: { $0.id == id }) {
             switch jobs[index].status {
@@ -104,6 +157,7 @@ public final class ConverterManager: ObservableObject {
             }
         }
 
+        trimFinishedJobsIfNeeded()
         updateConvertingState()
         drainQueue()
     }
@@ -112,6 +166,7 @@ public final class ConverterManager: ObservableObject {
         guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
         switch jobs[index].status {
         case .failed, .cancelled:
+            lastProgressUpdates.removeValue(forKey: id)
             jobs[index].status = .pending
             jobs[index].outputURL = nil
             if !pendingQueue.contains(id) {
@@ -244,6 +299,7 @@ public final class ConverterManager: ObservableObject {
 
     private func startJob(_ job: ConversionJob) {
         let jobID = job.id
+        let taskToken = UUID()
         let customPaths = settingsStore.settings.customBinaryPaths
         let outputURL: URL
 
@@ -255,9 +311,16 @@ public final class ConverterManager: ObservableObject {
             )
         } catch {
             updateJob(id: jobID, status: .failed(error.localizedDescription), outputURL: nil)
+            trimFinishedJobsIfNeeded()
             drainQueue()
             return
         }
+
+        let normalizedOutputPath = outputURL.standardizedFileURL.path
+        reservedOutputPaths.insert(normalizedOutputPath)
+        jobOutputPaths[jobID] = normalizedOutputPath
+        runningTaskTokens[jobID] = taskToken
+        lastProgressUpdates.removeValue(forKey: jobID)
 
         updateJob(id: jobID, status: .running(0.05), outputURL: nil)
 
@@ -273,38 +336,39 @@ public final class ConverterManager: ObservableObject {
                     onProgress: { [weak self] progress in
                         Task { @MainActor [weak self] in
                             guard let self = self else { return }
-                            self.updateRunningProgress(id: jobID, progress: progress)
+                            self.updateRunningProgress(id: jobID, token: taskToken, progress: progress)
                         }
                     },
                     registerProcess: { process in
-                        registry.set(process, for: jobID)
+                        registry.set(process, for: jobID, token: taskToken)
                     }
                 )
 
-                registry.set(nil, for: jobID)
+                registry.set(nil, for: jobID, token: taskToken)
 
                 if Task.isCancelled {
-                    self.finishJob(id: jobID, status: .cancelled, outputURL: nil)
+                    self.finishJob(id: jobID, token: taskToken, status: .cancelled, outputURL: nil)
                 } else {
-                    self.finishJob(id: jobID, status: .completed(finalURL), outputURL: finalURL)
+                    self.finishJob(id: jobID, token: taskToken, status: .completed(finalURL), outputURL: finalURL)
                 }
             } catch is CancellationError {
-                registry.set(nil, for: jobID)
-                self.finishJob(id: jobID, status: .cancelled, outputURL: nil)
+                registry.set(nil, for: jobID, token: taskToken)
+                self.finishJob(id: jobID, token: taskToken, status: .cancelled, outputURL: nil)
             } catch let error as ConverterError {
-                registry.set(nil, for: jobID)
+                registry.set(nil, for: jobID, token: taskToken)
                 if case .cancelled = error {
-                    self.finishJob(id: jobID, status: .cancelled, outputURL: nil)
+                    self.finishJob(id: jobID, token: taskToken, status: .cancelled, outputURL: nil)
                 } else {
                     self.finishJob(
                         id: jobID,
+                        token: taskToken,
                         status: .failed(error.errorDescription ?? error.localizedDescription),
                         outputURL: nil
                     )
                 }
             } catch {
-                registry.set(nil, for: jobID)
-                self.finishJob(id: jobID, status: .failed(error.localizedDescription), outputURL: nil)
+                registry.set(nil, for: jobID, token: taskToken)
+                self.finishJob(id: jobID, token: taskToken, status: .failed(error.localizedDescription), outputURL: nil)
             }
         }
 
@@ -328,21 +392,63 @@ public final class ConverterManager: ObservableObject {
                 archiveURL: job.sourceURL,
                 outputDirectory: outputURL,
                 sourceFormat: job.sourceFormat,
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             onProgress(1.0)
             return extractedDir
         }
 
-        // Archive compress action
+        // Archive-to-different-archive conversion: extract to temp dir and re-compress contents
+        // instead of double-wrapping the source archive.
         if job.targetFormat.category == .archive {
+            let sourceCategory = job.sourceFormat?.category
+            if sourceCategory == .archive, job.sourceFormat?.id != job.targetFormat.id {
+                let fm = FileManager.default
+                let tempExtractDir = fm.temporaryDirectory
+                    .appendingPathComponent("TibaTibaNotch-Recompress-\(UUID().uuidString)", isDirectory: true)
+                defer { try? fm.removeItem(at: tempExtractDir) }
+
+                onProgress(0.15)
+                _ = try await ArchiveConverterService.extract(
+                    archiveURL: job.sourceURL,
+                    outputDirectory: tempExtractDir,
+                    sourceFormat: job.sourceFormat,
+                    customBinaryPaths: customBinaryPaths,
+                    registerProcess: registerProcess
+                )
+
+                try Task.checkCancellation()
+                let contents = try fm.contentsOfDirectory(
+                    at: tempExtractDir,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                guard !contents.isEmpty else {
+                    throw ConverterError.invalidInput("Archive is empty and cannot be re-compressed.")
+                }
+
+                onProgress(0.55)
+                try await ArchiveConverterService.compress(
+                    inputURLs: contents,
+                    outputURL: outputURL,
+                    targetFormat: job.targetFormat,
+                    preset: job.preset,
+                    customBinaryPaths: customBinaryPaths,
+                    registerProcess: registerProcess
+                )
+                onProgress(1.0)
+                return outputURL
+            }
+
             onProgress(0.2)
             try await ArchiveConverterService.compress(
                 inputURLs: [job.sourceURL],
                 outputURL: outputURL,
                 targetFormat: job.targetFormat,
                 preset: job.preset,
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             onProgress(1.0)
             return outputURL
@@ -375,7 +481,8 @@ public final class ConverterManager: ObservableObject {
                 sourceFormat: job.sourceFormat,
                 targetFormat: job.targetFormat,
                 preset: job.preset,
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             onProgress(1.0)
             return outputURL
@@ -389,7 +496,8 @@ public final class ConverterManager: ObservableObject {
                 outputURL: outputURL,
                 sourceFormat: job.sourceFormat,
                 targetFormat: job.targetFormat,
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             onProgress(1.0)
             return outputURL
@@ -401,12 +509,23 @@ public final class ConverterManager: ObservableObject {
         )
     }
 
-    private func updateRunningProgress(id: UUID, progress: Double) {
+    private func updateRunningProgress(id: UUID, token: UUID, progress: Double) {
+        guard runningTaskTokens[id] == token else { return }
         guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
-        if case .running = jobs[index].status {
-            let clamped = min(0.99, max(0.02, progress))
-            jobs[index].status = .running(clamped)
+        guard case .running = jobs[index].status else { return }
+
+        let clamped = progress >= 1.0 ? 1.0 : min(0.99, max(0.02, progress))
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = lastProgressUpdates[id], clamped < 1.0 {
+            let delta = abs(clamped - last.value)
+            let elapsed = now - last.time
+            if delta < 0.01 && elapsed < 0.066 {
+                return
+            }
         }
+
+        lastProgressUpdates[id] = (value: clamped, time: now)
+        jobs[index].status = .running(clamped >= 1.0 ? 0.99 : clamped)
     }
 
     private func updateJob(id: UUID, status: ConversionStatus, outputURL: URL?) {
@@ -415,8 +534,17 @@ public final class ConverterManager: ObservableObject {
         jobs[index].outputURL = outputURL
     }
 
-    private func finishJob(id: UUID, status: ConversionStatus, outputURL: URL?) {
+    private func finishJob(id: UUID, token: UUID, status: ConversionStatus, outputURL: URL?) {
+        // Ignore stale completions/errors from cancelled tasks superseded by a retry.
+        guard runningTaskTokens[id] == token else { return }
+
+        runningTaskTokens.removeValue(forKey: id)
         runningTasks.removeValue(forKey: id)
+        lastProgressUpdates.removeValue(forKey: id)
+        if let reserved = jobOutputPaths.removeValue(forKey: id) {
+            reservedOutputPaths.remove(reserved)
+        }
+
         if let index = jobs.firstIndex(where: { $0.id == id }) {
             // Do not overwrite explicit cancellation with a late error.
             if case .cancelled = jobs[index].status {
@@ -426,8 +554,35 @@ public final class ConverterManager: ObservableObject {
                 jobs[index].outputURL = outputURL
             }
         }
+        trimFinishedJobsIfNeeded()
         updateConvertingState()
         drainQueue()
+    }
+
+    private func trimFinishedJobsIfNeeded() {
+        var finishedCount = 0
+        for job in jobs {
+            switch job.status {
+            case .completed, .failed, .cancelled:
+                finishedCount += 1
+            case .pending, .running:
+                break
+            }
+        }
+
+        guard finishedCount > maxFinishedJobs else { return }
+        var toRemove = finishedCount - maxFinishedJobs
+        var idx = jobs.count - 1
+        while idx >= 0 && toRemove > 0 {
+            switch jobs[idx].status {
+            case .completed, .failed, .cancelled:
+                jobs.remove(at: idx)
+                toRemove -= 1
+            case .pending, .running:
+                break
+            }
+            idx -= 1
+        }
     }
 
     private func updateConvertingState() {
@@ -504,7 +659,8 @@ public final class ConverterManager: ObservableObject {
         let fm = FileManager.default
         let baseName = fileExtension.isEmpty ? stem : "\(stem).\(fileExtension)"
         let candidate = directory.appendingPathComponent(baseName, isDirectory: isDirectory)
-        if !fm.fileExists(atPath: candidate.path) {
+        let candidatePath = candidate.standardizedFileURL.path
+        if !fm.fileExists(atPath: candidate.path) && !reservedOutputPaths.contains(candidatePath) {
             return candidate
         }
 
@@ -514,7 +670,8 @@ public final class ConverterManager: ObservableObject {
                 ? "\(stem) (\(counter))"
                 : "\(stem) (\(counter)).\(fileExtension)"
             let numberedURL = directory.appendingPathComponent(numberedName, isDirectory: isDirectory)
-            if !fm.fileExists(atPath: numberedURL.path) {
+            let numberedPath = numberedURL.standardizedFileURL.path
+            if !fm.fileExists(atPath: numberedURL.path) && !reservedOutputPaths.contains(numberedPath) {
                 return numberedURL
             }
             counter += 1
@@ -528,13 +685,13 @@ public final class ConverterManager: ObservableObject {
 
 private final class ActiveProcessRegistry: @unchecked Sendable {
     private let lock = NSLock()
-    private var processes: [UUID: Process] = [:]
+    private var processes: [UUID: (token: UUID, process: Process)] = [:]
 
-    func set(_ process: Process?, for id: UUID) {
+    func set(_ process: Process?, for id: UUID, token: UUID) {
         lock.lock()
         if let process = process {
-            processes[id] = process
-        } else {
+            processes[id] = (token: token, process: process)
+        } else if processes[id]?.token == token {
             processes.removeValue(forKey: id)
         }
         lock.unlock()
@@ -542,9 +699,19 @@ private final class ActiveProcessRegistry: @unchecked Sendable {
 
     func terminate(for id: UUID) {
         lock.lock()
-        let proc = processes.removeValue(forKey: id)
+        let entry = processes.removeValue(forKey: id)
         lock.unlock()
-        if let proc = proc, proc.isRunning {
+        if let proc = entry?.process, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    func terminateAll() {
+        lock.lock()
+        let all = Array(processes.values.map(\.process))
+        processes.removeAll()
+        lock.unlock()
+        for proc in all where proc.isRunning {
             proc.terminate()
         }
     }

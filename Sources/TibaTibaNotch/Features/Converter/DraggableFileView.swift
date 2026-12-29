@@ -18,15 +18,21 @@ public struct DraggableFileView: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: DraggableFileNSView, context: Context) {
-        nsView.fileURL = fileURL
-        nsView.toolTip = tooltip
+        if nsView.fileURL != fileURL {
+            nsView.fileURL = fileURL
+        }
+        if nsView.toolTip != tooltip {
+            nsView.toolTip = tooltip
+        }
     }
 }
 
 public final class DraggableFileNSView: NSView, NSDraggingSource {
     public var fileURL: URL? {
         didSet {
-            needsDisplay = true
+            if fileURL != oldValue {
+                needsDisplay = true
+            }
         }
     }
 
@@ -93,9 +99,10 @@ public final class DraggableFileNSView: NSView, NSDraggingSource {
             systemSymbolName: "arrow.up.right.square",
             accessibilityDescription: "Drag file"
         ) {
-            let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
-            let configured = symbol.withSymbolConfiguration(config) ?? symbol
             let tint = isHovering ? NSColor.white : NSColor.white.withAlphaComponent(0.75)
+            let sizeConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            let colorConfig = NSImage.SymbolConfiguration(paletteColors: [tint])
+            let configured = symbol.withSymbolConfiguration(sizeConfig.applying(colorConfig)) ?? symbol
 
             let imageSize = NSSize(width: 12, height: 12)
             let drawRect = NSRect(
@@ -104,15 +111,7 @@ public final class DraggableFileNSView: NSView, NSDraggingSource {
                 width: imageSize.width,
                 height: imageSize.height
             )
-
-            let tinted = configured.copy() as? NSImage ?? configured
-            tinted.lockFocus()
-            tint.set()
-            let fullRect = NSRect(origin: .zero, size: tinted.size)
-            fullRect.fill(using: .sourceAtop)
-            tinted.unlockFocus()
-            tinted.isTemplate = false
-            tinted.draw(in: drawRect)
+            configured.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
         }
     }
 
@@ -128,14 +127,18 @@ public final class DraggableFileNSView: NSView, NSDraggingSource {
 
     public override func mouseDragged(with event: NSEvent) {
         guard let fileURL = fileURL else { return }
+        guard let start = mouseDownPoint else { return }
 
         let currentPoint = convert(event.locationInWindow, from: nil)
-        if let start = mouseDownPoint {
-            let dx = currentPoint.x - start.x
-            let dy = currentPoint.y - start.y
-            if hypot(dx, dy) < 2 {
-                return
-            }
+        let dx = currentPoint.x - start.x
+        let dy = currentPoint.y - start.y
+        if hypot(dx, dy) < 2 {
+            return
+        }
+
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            mouseDownPoint = nil
+            return
         }
 
         let item = NSDraggingItem(pasteboardWriter: fileURL as NSURL)
@@ -167,6 +170,8 @@ public final class DraggableFileNSView: NSView, NSDraggingSource {
         endedAt screenPoint: NSPoint,
         operation: NSDragOperation
     ) {
-        NSCursor.arrow.set()
+        if NSCursor.current == .closedHand {
+            NSCursor.openHand.set()
+        }
     }
 }
