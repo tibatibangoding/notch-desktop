@@ -11,8 +11,8 @@ public final class NotchWindowController: NSWindowController {
     private let hostingView: NSHostingView<AnyView>
 
     private var cancellables: Set<AnyCancellable> = []
-    private var globalMonitors: [Any] = []
-    private var localMonitors: [Any] = []
+    private nonisolated(unsafe) var globalMonitors: [Any] = []
+    private nonisolated(unsafe) var localMonitors: [Any] = []
 
     private var hoverEnterTask: Task<Void, Never>?
     private var hoverExitTask: Task<Void, Never>?
@@ -27,8 +27,6 @@ public final class NotchWindowController: NSWindowController {
     private var cachedIsFullscreen: Bool = false
     private var cachedDisplayPreference: DisplayPreference
     private var cachedFullscreenBehavior: FullscreenBehavior
-    private var lastMouseMoveTime: CFAbsoluteTime = 0
-    private var lastDragCheckTime: CFAbsoluteTime = 0
 
     private let monitorState = EventMonitorState()
 
@@ -79,15 +77,19 @@ public final class NotchWindowController: NSWindowController {
             mouseLocation: NSEvent.mouseLocation
         )
         let initialFrame: NSRect
+        let initialMetrics: NotchScreenMetrics?
         if let screen = initialScreen {
-            Self.syncPhysicalNotchMetrics(from: screen, into: appState)
+            let metrics = NotchGeometry.metrics(for: screen)
+            initialMetrics = metrics
+            Self.syncPhysicalNotchMetrics(from: metrics, into: appState)
             initialFrame = NotchGeometry.panelFrame(
                 for: appState.notchState,
-                on: screen,
+                metrics: metrics,
                 hasIdleActivity: appState.hasIdleActivity
             )
             self.lastScreenIdentifier = NotchGeometry.screenIdentifier(for: screen)
         } else {
+            initialMetrics = nil
             let size = appState.notchState.referenceSize
             initialFrame = NSRect(x: 0, y: 0, width: size.width, height: size.height)
             self.lastScreenIdentifier = nil
@@ -112,8 +114,8 @@ public final class NotchWindowController: NSWindowController {
 
         super.init(window: createdPanel)
 
-        if let screen = initialScreen {
-            updateCachedScreenMetrics(from: screen)
+        if let metrics = initialMetrics {
+            updateCachedScreenMetrics(from: metrics)
         } else {
             syncMonitorState()
         }
@@ -141,19 +143,20 @@ public final class NotchWindowController: NSWindowController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        for monitor in globalMonitors {
+            NSEvent.removeMonitor(monitor)
+        }
+        for monitor in localMonitors {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
     public func showNotch() {
         guard !isTornDown else { return }
         isManuallyHidden = false
         syncMonitorState()
         updateVisibilityAndPosition(animated: false)
-    }
-
-    public func hideNotch() {
-        guard !isTornDown else { return }
-        isManuallyHidden = true
-        syncMonitorState()
-        cancelHoverTasks()
-        panel.orderOut(nil)
     }
 
     public func reposition(animated: Bool = true) {
@@ -162,16 +165,17 @@ public final class NotchWindowController: NSWindowController {
         reposition(on: screen, animated: animated)
     }
 
-    private func reposition(on screen: NSScreen, animated: Bool) {
+    private func reposition(on screen: NSScreen, metrics: NotchScreenMetrics? = nil, animated: Bool) {
+        let resolvedMetrics = metrics ?? NotchGeometry.metrics(for: screen)
         let targetIdentifier = NotchGeometry.screenIdentifier(for: screen)
         let screenChanged = (lastScreenIdentifier != nil && lastScreenIdentifier != targetIdentifier)
         lastScreenIdentifier = targetIdentifier
 
-        updateCachedScreenMetrics(from: screen)
-        Self.syncPhysicalNotchMetrics(from: screen, into: appState)
+        updateCachedScreenMetrics(from: resolvedMetrics)
+        Self.syncPhysicalNotchMetrics(from: resolvedMetrics, into: appState)
         let targetFrame = NotchGeometry.panelFrame(
             for: appState.notchState,
-            on: screen,
+            metrics: resolvedMetrics,
             hasIdleActivity: appState.hasIdleActivity
         )
         applyPanelFrame(targetFrame, animated: animated && !screenChanged)
@@ -201,7 +205,8 @@ public final class NotchWindowController: NSWindowController {
         localMonitors.removeAll()
 
         panel.allowsKeyInput = false
-        panel.orderOut(nil)
+        panel.makeFirstResponder(nil)
+        hidePanelWindow()
         panel.close()
     }
 
@@ -209,6 +214,7 @@ public final class NotchWindowController: NSWindowController {
 
     private func bindSubscriptions() {
         appState.$notchState
+            .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] newState in
                 guard let self = self else { return }
@@ -217,8 +223,8 @@ public final class NotchWindowController: NSWindowController {
                     self.hoverEnterTask = nil
                 }
                 self.panel.allowsKeyInput = newState.isExpanded || self.appState.isTextInputActive
-                if !newState.isExpanded && !self.appState.isTextInputActive && self.panel.isKeyWindow {
-                    self.panel.resignKey()
+                if !newState.isExpanded && !self.appState.isTextInputActive {
+                    self.panel.makeFirstResponder(nil)
                 }
                 self.syncMonitorState()
                 self.updateVisibilityAndPosition(animated: true)
@@ -226,18 +232,20 @@ public final class NotchWindowController: NSWindowController {
             .store(in: &cancellables)
 
         appState.$isTextInputActive
+            .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] isActive in
                 self?.handleTextInputActiveChanged(isActive)
             }
             .store(in: &cancellables)
 
-        Publishers.CombineLatest3(
+        Publishers.CombineLatest4(
             appState.$pendingAgentCount,
             appState.$isMediaPlaying,
-            appState.$discordUnreadCount
+            appState.$discordUnreadCount,
+            appState.$discordMentionCount
         )
-        .map { $0 > 0 || $1 || $2 > 0 }
+        .map { $0 > 0 || $1 || $2 > 0 || $3 > 0 }
         .removeDuplicates()
         .dropFirst()
         .receive(on: RunLoop.main)
@@ -276,7 +284,8 @@ public final class NotchWindowController: NSWindowController {
             }
             .store(in: &cancellables)
 
-        NSWorkspace.shared.notificationCenter
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceCenter
             .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -284,11 +293,38 @@ public final class NotchWindowController: NSWindowController {
             }
             .store(in: &cancellables)
 
-        NSWorkspace.shared.notificationCenter
+        workspaceCenter
             .publisher(for: NSWorkspace.didActivateApplicationNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.scheduleFullscreenRefresh(immediate: false)
+            }
+            .store(in: &cancellables)
+
+        workspaceCenter
+            .publisher(for: NSWorkspace.screensDidSleepNotification)
+            .merge(with: workspaceCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification))
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                self.appState.isScreenAsleep = true
+                self.cancelHoverTasks()
+                self.syncMonitorState()
+            }
+            .store(in: &cancellables)
+
+        workspaceCenter
+            .publisher(for: NSWorkspace.screensDidWakeNotification)
+            .merge(
+                with: workspaceCenter.publisher(for: NSWorkspace.didWakeNotification),
+                workspaceCenter.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)
+            )
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                self.appState.isScreenAsleep = false
+                self.updateVisibilityAndPosition(animated: false)
+                self.scheduleFullscreenRefresh(immediate: true)
             }
             .store(in: &cancellables)
     }
@@ -317,16 +353,13 @@ public final class NotchWindowController: NSWindowController {
             panel.makeKeyAndOrderFront(nil)
         } else {
             panel.allowsKeyInput = appState.notchState.isExpanded
-            if panel.isKeyWindow {
-                panel.resignKey()
-            }
+            panel.makeFirstResponder(nil)
         }
     }
 
     // MARK: - Fullscreen & Frame Management
 
-    private static func syncPhysicalNotchMetrics(from screen: NSScreen, into appState: AppState) {
-        let metrics = NotchGeometry.metrics(for: screen)
+    private static func syncPhysicalNotchMetrics(from metrics: NotchScreenMetrics, into appState: AppState) {
         let targetWidth = metrics.hasPhysicalNotch ? metrics.notchWidth : 0
         let targetHeight = metrics.hasPhysicalNotch ? metrics.notchHeight : 0
 
@@ -349,8 +382,7 @@ public final class NotchWindowController: NSWindowController {
         )
     }
 
-    private func updateCachedScreenMetrics(from screen: NSScreen) {
-        let metrics = NotchGeometry.metrics(for: screen)
+    private func updateCachedScreenMetrics(from metrics: NotchScreenMetrics) {
         cachedScreenFrame = metrics.screenFrame
         cachedSafeAreaTop = metrics.safeAreaTop
         cachedPrimaryScreenHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
@@ -365,12 +397,32 @@ public final class NotchWindowController: NSWindowController {
             isExpanded: appState.notchState.isExpanded,
             isDropZone: appState.notchState == .dropZone,
             isDraggingFiles: isDraggingFiles,
+            hasHoverEnterTask: hoverEnterTask != nil,
             tracksMouseScreen: cachedDisplayPreference == .mouseScreen,
             isManuallyHidden: isManuallyHidden,
             isTornDown: isTornDown,
-            screenMaxY: cachedScreenFrame.maxY,
+            cachedScreenFrame: cachedScreenFrame,
             dropMinY: cachedDropTriggerZone.minY
         )
+    }
+
+    private func hidePanelWindow() {
+        panel.orderOut(nil)
+        if NSCursor.current == .pointingHand {
+            NSCursor.arrow.set()
+        }
+        if appState.isPanelVisible {
+            appState.isPanelVisible = false
+        }
+    }
+
+    private func showPanelWindow() {
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+        if !appState.isPanelVisible {
+            appState.isPanelVisible = true
+        }
     }
 
     private func scheduleFullscreenRefresh(immediate: Bool = false) {
@@ -383,7 +435,8 @@ public final class NotchWindowController: NSWindowController {
             guard !Task.isCancelled, let self = self, !self.isTornDown else { return }
 
             if self.cachedScreenFrame == .zero, let screen = self.currentTargetScreen() {
-                self.updateCachedScreenMetrics(from: screen)
+                let metrics = NotchGeometry.metrics(for: screen)
+                self.updateCachedScreenMetrics(from: metrics)
             }
             guard self.cachedScreenFrame != .zero else { return }
 
@@ -429,15 +482,16 @@ public final class NotchWindowController: NSWindowController {
     private func updateVisibilityAndPosition(animated: Bool) {
         guard !isTornDown else { return }
         guard !isManuallyHidden else {
-            panel.orderOut(nil)
+            hidePanelWindow()
             return
         }
         guard let screen = currentTargetScreen() else {
-            panel.orderOut(nil)
+            hidePanelWindow()
             return
         }
 
-        updateCachedScreenMetrics(from: screen)
+        let metrics = NotchGeometry.metrics(for: screen)
+        updateCachedScreenMetrics(from: metrics)
         let isFullscreen = cachedIsFullscreen
         let behavior = cachedFullscreenBehavior
 
@@ -447,7 +501,7 @@ public final class NotchWindowController: NSWindowController {
                 appState.collapse()
             }
             syncMonitorState()
-            panel.orderOut(nil)
+            hidePanelWindow()
             return
         }
 
@@ -457,16 +511,13 @@ public final class NotchWindowController: NSWindowController {
             }
             if appState.notchState == .idle {
                 syncMonitorState()
-                panel.orderOut(nil)
+                hidePanelWindow()
                 return
             }
         }
 
-        reposition(on: screen, animated: animated)
-
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
-        }
+        reposition(on: screen, metrics: metrics, animated: animated)
+        showPanelWindow()
     }
 
     private func applyPanelFrame(_ targetFrame: NSRect, animated: Bool) {
@@ -501,16 +552,23 @@ public final class NotchWindowController: NSWindowController {
 
         if let moveGlobal = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] _ in
             let now = CFAbsoluteTimeGetCurrent()
-            guard monitorState.shouldDispatchMouseMove(
+            switch monitorState.evaluateMouseMove(
                 now: now,
                 throttleInterval: moveThrottle,
                 topBandMargin: moveMargin,
-                mouseY: { NSEvent.mouseLocation.y }
-            ) else {
-                return
-            }
-            Task { @MainActor [weak self] in
-                self?.handleMouseMoved(at: now)
+                mouseLocation: NSEvent.mouseLocation
+            ) {
+            case .dispatchNow:
+                Task { @MainActor [weak self] in
+                    self?.handleMouseMoved()
+                }
+            case .scheduleTrailing(let delay):
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard monitorState.consumeTrailingMove() else { return }
+                    self?.handleMouseMoved()
+                }
+            case .ignore:
+                break
             }
         }) {
             globalMonitors.append(moveGlobal)
@@ -518,13 +576,21 @@ public final class NotchWindowController: NSWindowController {
 
         if let moveLocal = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] event in
             let now = CFAbsoluteTimeGetCurrent()
-            if monitorState.shouldDispatchMouseMove(
+            switch monitorState.evaluateMouseMove(
                 now: now,
                 throttleInterval: moveThrottle,
                 topBandMargin: moveMargin,
-                mouseY: { NSEvent.mouseLocation.y }
+                mouseLocation: NSEvent.mouseLocation
             ) {
-                self?.handleMouseMoved(at: now)
+            case .dispatchNow:
+                self?.handleMouseMoved()
+            case .scheduleTrailing(let delay):
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard monitorState.consumeTrailingMove() else { return }
+                    self?.handleMouseMoved()
+                }
+            case .ignore:
+                break
             }
             return event
         }) {
@@ -533,6 +599,7 @@ public final class NotchWindowController: NSWindowController {
 
         let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
         if let clickGlobal = NSEvent.addGlobalMonitorForEvents(matching: clickMask, handler: { [weak self] event in
+            guard monitorState.shouldDispatchGlobalInteraction() else { return }
             let isLeftMouseDown = event.type == .leftMouseDown
             Task { @MainActor [weak self] in
                 self?.handleMouseDown(isLeftMouseDown: isLeftMouseDown)
@@ -554,18 +621,19 @@ public final class NotchWindowController: NSWindowController {
                 now: now,
                 throttleInterval: dragThrottle,
                 topBandMargin: dragMargin,
-                mouseY: { NSEvent.mouseLocation.y }
+                mouseLocation: NSEvent.mouseLocation
             ) else {
                 return
             }
             Task { @MainActor [weak self] in
-                self?.handleLeftMouseDragged(at: now)
+                self?.handleLeftMouseDragged()
             }
         }) {
             globalMonitors.append(dragGlobal)
         }
 
         if let upGlobal = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp], handler: { [weak self] _ in
+            guard monitorState.shouldDispatchGlobalInteraction() else { return }
             Task { @MainActor [weak self] in
                 self?.handleLeftMouseUp()
             }
@@ -581,9 +649,8 @@ public final class NotchWindowController: NSWindowController {
         }
     }
 
-    private func handleMouseMoved(at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+    private func handleMouseMoved() {
         guard !isTornDown, !isManuallyHidden else { return }
-        lastMouseMoveTime = timestamp
         let mouseLocation = NSEvent.mouseLocation
 
         if cachedDisplayPreference == .mouseScreen && !appState.notchState.isExpanded {
@@ -594,7 +661,8 @@ public final class NotchWindowController: NSWindowController {
                         updateVisibilityAndPosition(animated: false)
                         scheduleFullscreenRefresh(immediate: true)
                     } else {
-                        updateCachedScreenMetrics(from: targetScreen)
+                        let metrics = NotchGeometry.metrics(for: targetScreen)
+                        updateCachedScreenMetrics(from: metrics)
                     }
                 }
             }
@@ -617,6 +685,7 @@ public final class NotchWindowController: NSWindowController {
             if appState.notchState == .compactPill {
                 hoverEnterTask?.cancel()
                 hoverEnterTask = nil
+                syncMonitorState()
             }
 
             if Self.shouldAutoExpandOnHover(for: appState.notchState) && hoverEnterTask == nil {
@@ -628,6 +697,7 @@ public final class NotchWindowController: NSWindowController {
                     }
                     guard !Task.isCancelled, let self = self else { return }
                     self.hoverEnterTask = nil
+                    self.syncMonitorState()
                     guard !self.isTornDown,
                           !self.isManuallyHidden,
                           !self.isDraggingFiles,
@@ -639,10 +709,14 @@ public final class NotchWindowController: NSWindowController {
 
                     self.appState.expand()
                 }
+                syncMonitorState()
             }
         } else {
-            hoverEnterTask?.cancel()
-            hoverEnterTask = nil
+            if hoverEnterTask != nil {
+                hoverEnterTask?.cancel()
+                hoverEnterTask = nil
+                syncMonitorState()
+            }
 
             if appState.notchState.isExpanded && !appState.isTextInputActive && hoverExitTask == nil {
                 hoverExitTask = Task { @MainActor [weak self] in
@@ -665,7 +739,7 @@ public final class NotchWindowController: NSWindowController {
     private func handleMouseDown(isLeftMouseDown: Bool) {
         guard !isTornDown else { return }
         let mouseLocation = NSEvent.mouseLocation
-        let startedInsidePanel = panel.frame.contains(mouseLocation)
+        let startedInsidePanel = panel.isVisible && panel.frame.contains(mouseLocation)
 
         if isLeftMouseDown {
             baselineDragChangeCount = NSPasteboard(name: .drag).changeCount
@@ -677,15 +751,16 @@ public final class NotchWindowController: NSWindowController {
         }
 
         if !startedInsidePanel {
-            hoverEnterTask?.cancel()
-            hoverEnterTask = nil
+            if hoverEnterTask != nil {
+                hoverEnterTask?.cancel()
+                hoverEnterTask = nil
+                syncMonitorState()
+            }
 
             if appState.isTextInputActive {
                 appState.isTextInputActive = false
                 panel.allowsKeyInput = false
-                if panel.isKeyWindow {
-                    panel.resignKey()
-                }
+                panel.makeFirstResponder(nil)
             }
 
             if appState.notchState.isExpanded {
@@ -694,11 +769,25 @@ public final class NotchWindowController: NSWindowController {
         }
     }
 
-    private func handleLeftMouseDragged(at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+    private func handleLeftMouseDragged() {
         guard !isTornDown, !isManuallyHidden else { return }
-        lastDragCheckTime = timestamp
 
         let mouseLocation = NSEvent.mouseLocation
+        if cachedDisplayPreference == .mouseScreen {
+            if cachedScreenFrame == .zero || !Self.containsPointInclusively(cachedScreenFrame, mouseLocation) {
+                if let targetScreen = currentTargetScreen() {
+                    let targetID = NotchGeometry.screenIdentifier(for: targetScreen)
+                    if targetID != lastScreenIdentifier {
+                        updateVisibilityAndPosition(animated: false)
+                        scheduleFullscreenRefresh(immediate: true)
+                    } else {
+                        let metrics = NotchGeometry.metrics(for: targetScreen)
+                        updateCachedScreenMetrics(from: metrics)
+                    }
+                }
+            }
+        }
+
         if !isDraggingFiles && appState.notchState != .dropZone &&
             cachedDropTriggerZone != .zero &&
             mouseLocation.y < cachedDropTriggerZone.minY - Self.dragTopBandMargin {
@@ -802,10 +891,14 @@ public final class NotchWindowController: NSWindowController {
     }
 
     private func cancelHoverTasks() {
+        let hadHoverEnter = hoverEnterTask != nil
         hoverEnterTask?.cancel()
         hoverEnterTask = nil
         hoverExitTask?.cancel()
         hoverExitTask = nil
+        if hadHoverEnter {
+            syncMonitorState()
+        }
     }
 
     private static func containsPointInclusively(_ rect: NSRect, _ point: NSPoint) -> Bool {
@@ -816,82 +909,149 @@ public final class NotchWindowController: NSWindowController {
     }
 }
 
+private enum MoveDispatchDecision {
+    case dispatchNow
+    case scheduleTrailing(delay: TimeInterval)
+    case ignore
+}
+
 private final class EventMonitorState: @unchecked Sendable {
     private let lock = NSLock()
     private var lastMoveTime: CFAbsoluteTime = 0
     private var lastDragTime: CFAbsoluteTime = 0
+    private var trailingMoveScheduled: Bool = false
     private var isExpanded: Bool = false
     private var isDropZone: Bool = false
     private var isDraggingFiles: Bool = false
+    private var hasHoverEnterTask: Bool = false
     private var tracksMouseScreen: Bool = false
     private var isManuallyHidden: Bool = false
     private var isTornDown: Bool = false
-    private var screenMaxY: CGFloat = 0
+    private var cachedScreenFrame: NSRect = .zero
     private var dropMinY: CGFloat = 0
 
     func update(
         isExpanded: Bool,
         isDropZone: Bool,
         isDraggingFiles: Bool,
+        hasHoverEnterTask: Bool,
         tracksMouseScreen: Bool,
         isManuallyHidden: Bool,
         isTornDown: Bool,
-        screenMaxY: CGFloat,
+        cachedScreenFrame: NSRect,
         dropMinY: CGFloat
     ) {
         lock.lock()
         self.isExpanded = isExpanded
         self.isDropZone = isDropZone
         self.isDraggingFiles = isDraggingFiles
+        self.hasHoverEnterTask = hasHoverEnterTask
         self.tracksMouseScreen = tracksMouseScreen
         self.isManuallyHidden = isManuallyHidden
         self.isTornDown = isTornDown
-        self.screenMaxY = screenMaxY
+        self.cachedScreenFrame = cachedScreenFrame
         self.dropMinY = dropMinY
         lock.unlock()
     }
 
-    func shouldDispatchMouseMove(
+    func evaluateMouseMove(
         now: CFAbsoluteTime,
         throttleInterval: CFAbsoluteTime,
         topBandMargin: CGFloat,
-        mouseY: () -> CGFloat
-    ) -> Bool {
+        mouseLocation: NSPoint
+    ) -> MoveDispatchDecision {
         lock.lock()
-        guard !isTornDown, !isManuallyHidden, now - lastMoveTime >= throttleInterval else {
-            lock.unlock()
-            return false
-        }
-        let shouldCheckTopBand = !isExpanded && !tracksMouseScreen && screenMaxY > 0
-        let thresholdY = screenMaxY - topBandMargin
-        lastMoveTime = now
-        lock.unlock()
+        defer { lock.unlock() }
 
-        if shouldCheckTopBand && mouseY() < thresholdY {
+        guard !isTornDown, !isManuallyHidden else {
+            return .ignore
+        }
+
+        let inTopBand = cachedScreenFrame == .zero || mouseLocation.y >= cachedScreenFrame.maxY - topBandMargin
+        let leftCachedScreen = cachedScreenFrame != .zero && !Self.containsPointInclusively(cachedScreenFrame, mouseLocation)
+
+        if hasHoverEnterTask && !inTopBand {
+            lastMoveTime = now
+            trailingMoveScheduled = false
+            return .dispatchNow
+        }
+
+        let needsProcessing: Bool
+        if isExpanded || hasHoverEnterTask {
+            needsProcessing = true
+        } else if tracksMouseScreen {
+            needsProcessing = leftCachedScreen || inTopBand
+        } else {
+            needsProcessing = inTopBand
+        }
+
+        guard needsProcessing else {
+            return .ignore
+        }
+
+        let elapsed = now - lastMoveTime
+        if elapsed >= throttleInterval {
+            lastMoveTime = now
+            trailingMoveScheduled = false
+            return .dispatchNow
+        }
+
+        if !trailingMoveScheduled {
+            trailingMoveScheduled = true
+            let delay = max(0.005, throttleInterval - elapsed)
+            return .scheduleTrailing(delay: delay)
+        }
+
+        return .ignore
+    }
+
+    func consumeTrailingMove() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard !isTornDown, !isManuallyHidden, trailingMoveScheduled else {
+            trailingMoveScheduled = false
             return false
         }
+        trailingMoveScheduled = false
+        lastMoveTime = CFAbsoluteTimeGetCurrent()
         return true
+    }
+
+    func shouldDispatchGlobalInteraction() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isTornDown else { return false }
+        return isExpanded || isDropZone || isDraggingFiles
     }
 
     func shouldDispatchMouseDrag(
         now: CFAbsoluteTime,
         throttleInterval: CFAbsoluteTime,
         topBandMargin: CGFloat,
-        mouseY: () -> CGFloat
+        mouseLocation: NSPoint
     ) -> Bool {
         lock.lock()
         guard !isTornDown, !isManuallyHidden, now - lastDragTime >= throttleInterval else {
             lock.unlock()
             return false
         }
-        let shouldCheckDragBand = !isDraggingFiles && !isDropZone && dropMinY > 0
+        let leftCachedScreen = tracksMouseScreen && cachedScreenFrame != .zero && !Self.containsPointInclusively(cachedScreenFrame, mouseLocation)
+        let shouldCheckDragBand = !isDraggingFiles && !isDropZone && !leftCachedScreen && dropMinY > 0
         let thresholdY = dropMinY - topBandMargin
         lastDragTime = now
         lock.unlock()
 
-        if shouldCheckDragBand && mouseY() < thresholdY {
+        if shouldCheckDragBand && mouseLocation.y < thresholdY {
             return false
         }
         return true
+    }
+
+    private static func containsPointInclusively(_ rect: NSRect, _ point: NSPoint) -> Bool {
+        point.x >= rect.minX &&
+        point.x <= rect.maxX &&
+        point.y >= rect.minY &&
+        point.y <= rect.maxY
     }
 }

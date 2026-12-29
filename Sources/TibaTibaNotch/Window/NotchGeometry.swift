@@ -195,14 +195,18 @@ public enum NotchGeometry {
             return false
         }
 
-        let minExpectedHeight = screenFrame.height - max(safeAreaTop, 0) - 2
+        let clampedSafeTop = max(safeAreaTop, 0)
         let minExpectedWidth = screenFrame.width - 2
+        let minFullHeight = screenFrame.height - 2
+        let minBelowNotchHeight = screenFrame.height - clampedSafeTop - 2
+        let center = NSPoint(x: screenFrame.midX, y: screenFrame.midY)
+        let menuBarLayer = Int(CGWindowLevelForKey(.mainMenuWindow))
+
+        var hasWindowCoveringBelowNotch = false
+        var hasVisibleMenuBar = false
 
         for info in windowList {
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
-                  ownerPID == frontmostPID,
-                  let layer = info[kCGWindowLayer as String] as? Int,
-                  layer == 0,
+            guard let layer = info[kCGWindowLayer as String] as? Int,
                   let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                   let quartzRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
                 continue
@@ -216,34 +220,35 @@ public enum NotchGeometry {
                 height: quartzRect.size.height
             )
 
-            let coversScreen = cocoaRect.width >= minExpectedWidth
-                && cocoaRect.height >= minExpectedHeight
-                && cocoaRect.contains(NSPoint(x: screenFrame.midX, y: screenFrame.midY))
-
-            if coversScreen {
-                return true
+            if layer == 0,
+               let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
+               ownerPID == frontmostPID,
+               cocoaRect.width >= minExpectedWidth,
+               cocoaRect.contains(center) {
+                if cocoaRect.height >= minFullHeight {
+                    return true
+                }
+                if clampedSafeTop > 0 && cocoaRect.height >= minBelowNotchHeight {
+                    hasWindowCoveringBelowNotch = true
+                }
+            } else if layer == menuBarLayer {
+                let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+                if alpha > 0,
+                   cocoaRect.width >= screenFrame.width * 0.8,
+                   cocoaRect.height > 0,
+                   cocoaRect.maxY >= screenFrame.maxY - 2,
+                   cocoaRect.minY < screenFrame.maxY,
+                   cocoaRect.midX >= screenFrame.minX,
+                   cocoaRect.midX <= screenFrame.maxX {
+                    hasVisibleMenuBar = true
+                }
             }
         }
 
-        return false
-    }
-
-    public static func isMenuBarFullscreenHidden(screen: NSScreen) -> Bool {
-        guard let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
-            return false
+        if hasWindowCoveringBelowNotch {
+            return !hasVisibleMenuBar
         }
-
-        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
-            ?? NSScreen.screens.first?.frame.height
-            ?? screen.frame.height
-
-        return isFullscreenActive(
-            screenFrame: screen.frame,
-            safeAreaTop: screen.safeAreaInsets.top,
-            primaryScreenHeight: primaryHeight,
-            frontmostPID: frontmostPID,
-            selfPID: ProcessInfo.processInfo.processIdentifier
-        )
+        return false
     }
 
     public static func screenIdentifier(for screen: NSScreen) -> String {

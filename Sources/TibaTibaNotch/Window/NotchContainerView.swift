@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -16,10 +17,10 @@ public struct NotchContainerView<
     private let converterContent: ConverterContent
 
     @State private var isDropTargeted: Bool = false
-    @State private var isConverterDropTargeted: Bool = false
     @State private var isHoveringCompactClose: Bool = false
     @State private var isHoveringSettings: Bool = false
     @State private var hoveredTab: NotchTab?
+    @State private var cachedArtworkImage: NSImage?
 
     public init(
         appState: AppState,
@@ -87,6 +88,12 @@ public struct NotchContainerView<
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(NotchTheme.springAnimation, value: appState.notchState)
         .animation(NotchTheme.springAnimation, value: appState.selectedTab)
+        .onAppear {
+            updateCachedArtwork(from: appState.activeMediaArtworkData)
+        }
+        .onChange(of: appState.activeMediaArtworkData) { newData in
+            updateCachedArtwork(from: newData)
+        }
     }
 
     @ViewBuilder
@@ -195,8 +202,7 @@ public struct NotchContainerView<
 
     @ViewBuilder
     private var idleArtworkThumbnail: some View {
-        if let artworkData = appState.activeMediaArtworkData,
-           let nsImage = NSImage(data: artworkData) {
+        if let nsImage = cachedArtworkImage {
             Image(nsImage: nsImage)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
@@ -239,8 +245,12 @@ public struct NotchContainerView<
             }
 
             if appState.notchState == .idle && appState.isMediaPlaying {
+                let shouldAnimate = appState.isMediaAudioPlaying
+                    && appState.isPanelVisible
+                    && !appState.isScreenAsleep
                 if appState.hasPhysicalNotch {
                     AudioWaveIndicatorView(
+                        isAnimating: shouldAnimate,
                         barCount: 7,
                         barWidth: 2.5,
                         barSpacing: 2.5,
@@ -249,6 +259,7 @@ public struct NotchContainerView<
                     )
                 } else {
                     AudioWaveIndicatorView(
+                        isAnimating: shouldAnimate,
                         barCount: 5,
                         barWidth: 2.0,
                         barSpacing: 2.0,
@@ -581,26 +592,6 @@ public struct NotchContainerView<
             discordContent
         case .converter:
             converterContent
-                .overlay(
-                    Group {
-                        if isConverterDropTargeted {
-                            RoundedRectangle(cornerRadius: NotchTheme.cardCornerRadius, style: .continuous)
-                                .stroke(
-                                    NotchTheme.accentBlue.opacity(0.85),
-                                    style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
-                                )
-                                .background(
-                                    RoundedRectangle(cornerRadius: NotchTheme.cardCornerRadius, style: .continuous)
-                                        .fill(NotchTheme.accentBlue.opacity(0.10))
-                                )
-                                .padding(8)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                )
-                .onDrop(of: [.fileURL], isTargeted: $isConverterDropTargeted) { providers in
-                    handleDropProviders(providers)
-                }
         }
     }
 
@@ -646,6 +637,31 @@ public struct NotchContainerView<
 
     // MARK: - Helpers
 
+    private func updateCachedArtwork(from data: Data?) {
+        guard let data = data, !data.isEmpty else {
+            cachedArtworkImage = nil
+            return
+        }
+        cachedArtworkImage = Self.downscaleArtwork(from: data, maxPixelSize: 44)
+    }
+
+    private static func downscaleArtwork(from data: Data, maxPixelSize: CGFloat) -> NSImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
+        return NSImage(data: data)
+    }
+
     private func handleDropProviders(_ providers: [NSItemProvider]) -> Bool {
         let typeIdentifier = UTType.fileURL.identifier
         let fileProviders = providers.filter {
@@ -679,6 +695,7 @@ public struct NotchContainerView<
 }
 
 private struct AudioWaveIndicatorView: View {
+    let isAnimating: Bool
     let barCount: Int
     let barWidth: CGFloat
     let barSpacing: CGFloat
@@ -688,12 +705,14 @@ private struct AudioWaveIndicatorView: View {
     private static let tickInterval: TimeInterval = 0.16
 
     init(
+        isAnimating: Bool,
         barCount: Int = 5,
         barWidth: CGFloat = 2.0,
         barSpacing: CGFloat = 2.0,
         minHeight: CGFloat = 4,
         maxHeight: CGFloat = 11
     ) {
+        self.isAnimating = isAnimating
         self.barCount = barCount
         self.barWidth = barWidth
         self.barSpacing = barSpacing
@@ -701,54 +720,45 @@ private struct AudioWaveIndicatorView: View {
         self.maxHeight = maxHeight
     }
 
+    private var idleScale: CGFloat {
+        guard maxHeight > 0 else { return 0.25 }
+        return min(max(minHeight / maxHeight, 0.15), 1.0)
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: Self.tickInterval)) { context in
-            let step = Int(floor(context.date.timeIntervalSinceReferenceDate / Self.tickInterval))
-            HStack(alignment: .center, spacing: barSpacing) {
-                ForEach(0..<barCount, id: \.self) { index in
-                    RoundedRectangle(cornerRadius: barWidth / 2, style: .continuous)
-                        .fill(NotchTheme.successGreen)
-                        .frame(width: barWidth, height: barHeight(for: index, step: step))
+        if isAnimating {
+            TimelineView(.periodic(from: .now, by: Self.tickInterval)) { context in
+                let step = Int(floor(context.date.timeIntervalSinceReferenceDate / Self.tickInterval))
+                HStack(alignment: .bottom, spacing: barSpacing) {
+                    ForEach(0..<barCount, id: \.self) { index in
+                        Capsule(style: .continuous)
+                            .fill(NotchTheme.successGreen)
+                            .frame(width: barWidth, height: maxHeight)
+                            .scaleEffect(y: barScale(for: index, step: step), anchor: .bottom)
+                    }
+                }
+                .frame(height: maxHeight, alignment: .bottom)
+                .animation(.easeInOut(duration: Self.tickInterval), value: step)
+            }
+        } else {
+            HStack(alignment: .bottom, spacing: barSpacing) {
+                ForEach(0..<barCount, id: \.self) { _ in
+                    Capsule(style: .continuous)
+                        .fill(NotchTheme.successGreen.opacity(0.65))
+                        .frame(width: barWidth, height: maxHeight)
+                        .scaleEffect(y: idleScale, anchor: .bottom)
                 }
             }
-            .frame(height: maxHeight, alignment: .center)
-            .animation(.easeInOut(duration: Self.tickInterval), value: step)
+            .frame(height: maxHeight, alignment: .bottom)
         }
     }
 
-    private func barHeight(for index: Int, step: Int) -> CGFloat {
+    private func barScale(for index: Int, step: Int) -> CGFloat {
         let basePhase = Double(index) * 0.85
         let primary = sin(Double(step) * 0.9 + basePhase)
         let harmonic = sin(Double(step) * 0.47 - Double(index) * 1.45) * 0.35
         let normalized = min(max((primary + harmonic + 1.35) / 2.7, 0.0), 1.0)
-        return minHeight + CGFloat(normalized) * (maxHeight - minHeight)
-    }
-}
-
-private enum DropURLParser {
-    static func extractFileURL(from item: NSSecureCoding?) -> URL? {
-        if let url = item as? URL {
-            return url
-        }
-        if let nsURL = item as? NSURL {
-            return nsURL as URL
-        }
-        if let data = item as? Data,
-           let pathOrURL = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !pathOrURL.isEmpty {
-            if let url = URL(string: pathOrURL), url.isFileURL {
-                return url
-            }
-            return URL(fileURLWithPath: pathOrURL)
-        }
-        if let string = item as? String, !string.isEmpty {
-            if let url = URL(string: string), url.isFileURL {
-                return url
-            }
-            return URL(fileURLWithPath: string)
-        }
-        return nil
+        return idleScale + CGFloat(normalized) * (1.0 - idleScale)
     }
 }
 
