@@ -7,7 +7,7 @@
 1. **Notch Shell & Window Engine** — Adaptive black notch panel supporting both notched MacBooks and non-notched displays (idle indicators, compact pill alerts, expanded tabs, fullscreen modes, global hotkey `⌥⇧N`, and menu bar status item).
 2. **AI Agents Hub** — Local HTTP/WebSocket hook server (`127.0.0.1:7842`) with blocking approval/deny/always-allow queues, plan review, and interactive Q&A cards for **Claude Code**, **Codex**, **Antigravity**, **Opencode**, and **Hermes**.
 3. **Media Controller** — Unified now-playing card, scrubbing, and transport controls for **Apple Music**, **Spotify**, and **YouTube Music** (live companion browser extension with AppleScript/JS fallback).
-4. **Mini Discord** — Embedded `WKWebView` Discord client with compact CSS injection, voice status pill (mute/deafen/disconnect), unread notifications, and automatic idle memory suspension.
+4. **Mini Discord** — Hybrid OLED `WKWebView` Discord Desktop web client (servers, DMs, categories, threads, mentions, and attachments with zero per-server bot setup), optional native Local RPC voice controls (mute/deafen/disconnect), unread notifications, zoom controls, and automatic idle memory suspension.
 5. **Drop-Zone File Converter** — Drag files directly onto the notch to stage and batch-convert images, video, audio, documents, and archives using native macOS frameworks plus optional Homebrew CLI tools.
 
 ## System Requirements
