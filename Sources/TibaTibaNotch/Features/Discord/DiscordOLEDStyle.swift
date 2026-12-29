@@ -184,14 +184,30 @@ public enum DiscordOLEDStyle: Sendable {
 
             ensureOLEDStyle();
 
+            window.__ttnTabVisible = true;
+            window.__ttnSetTabVisible = function(v) {
+                window.__ttnTabVisible = Boolean(v);
+                if (v) {
+                    attachTitleObserver();
+                    syncUnreadState();
+                }
+            };
+
             let lastTitle = null;
             let lastHref = null;
             let lastInVoice = null;
+            function detectInVoice() {
+                return Boolean(
+                    document.querySelector(
+                        'button[aria-label="Disconnect"], button[aria-label="Putuskan"], button[aria-label*="Disconnect" i], [class*="rtcConnectionStatus_"]'
+                    )
+                );
+            }
             function syncUnreadState() {
                 ensureOLEDStyle();
                 const currentTitle = document.title || '';
                 const currentHref = location.href || '';
-                const inVoice = Boolean(document.querySelector('button[aria-label="Disconnect"]'));
+                const inVoice = detectInVoice();
                 if (currentTitle !== lastTitle || currentHref !== lastHref || inVoice !== lastInVoice) {
                     lastTitle = currentTitle;
                     lastHref = currentHref;
@@ -233,11 +249,21 @@ public enum DiscordOLEDStyle: Sendable {
             } catch (_) {}
 
             let titleObserver = null;
+            let observedTitleEl = null;
             function attachTitleObserver() {
                 const titleEl = document.querySelector('title');
-                if (!titleEl || titleObserver) return;
+                if (!titleEl) return;
+                if (titleObserver && observedTitleEl && observedTitleEl.isConnected && observedTitleEl === titleEl) {
+                    return;
+                }
+                if (titleObserver) {
+                    titleObserver.disconnect();
+                    titleObserver = null;
+                    observedTitleEl = null;
+                }
                 titleObserver = new MutationObserver(syncUnreadState);
                 titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+                observedTitleEl = titleEl;
             }
             attachTitleObserver();
 
@@ -247,11 +273,14 @@ public enum DiscordOLEDStyle: Sendable {
                     attachTitleObserver();
                     syncUnreadState();
                 });
-                headObserver.observe(document.head, { childList: true, subtree: true });
+                headObserver.observe(document.head, { childList: true });
             }
 
             setInterval(function() {
                 attachTitleObserver();
+                if (!window.__ttnTabVisible && !lastInVoice) {
+                    return;
+                }
                 syncUnreadState();
             }, 3000);
 
@@ -282,9 +311,7 @@ public enum DiscordOLEDStyle: Sendable {
                     clearTimeout(blurTimer);
                     blurTimer = null;
                 }
-                if (isEditableElement(event.target)) {
-                    emitFocus(true);
-                }
+                emitFocus(isEditableElement(event.target));
             }, true);
 
             document.addEventListener('focusout', function() {
@@ -514,6 +541,8 @@ public enum DiscordOLEDStyle: Sendable {
                 return ("@me", nil, nil)
             } else if components.count == 3, isAllASCIIDigits(components[2]) {
                 return ("@me", components[2], nil)
+            } else if components.count == 4, isAllASCIIDigits(components[2]), isAllASCIIDigits(components[3]) {
+                return ("@me", components[2], components[3])
             } else {
                 return nil
             }

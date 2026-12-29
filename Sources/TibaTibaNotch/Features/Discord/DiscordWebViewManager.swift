@@ -101,12 +101,10 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
     @Published public private(set) var isInWebVoiceCall: Bool = false
     @Published public private(set) var isRoutingVoiceToDesktop: Bool = false
     @Published public private(set) var microphoneAuthorizationStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-    @Published public private(set) var currentURL: URL? = nil
-    @Published public private(set) var pageTitle: String = ""
+    internal var currentURL: URL? = nil
+    internal var pageTitle: String = ""
     @Published public private(set) var activeLocation: DiscordWebActiveLocation = .empty
     @Published public private(set) var loadError: String? = nil
-    @Published public private(set) var webMentionCount: Int = 0
-    @Published public private(set) var webHasUnread: Bool = false
     @Published public private(set) var zoomLevel: Double
 
     public private(set) var webView: WKWebView? = nil
@@ -115,14 +113,19 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
     private let settingsStore: SettingsStore
     private var lastVisitedURL: URL = DiscordOLEDStyle.discordAppURL
     private var isTabVisible: Bool = false
+    private var isClearingSession: Bool = false
     private var idleSuspendTask: Task<Void, Never>? = nil
+    private var lastIdleSuspendMinutes: Int
     private var settingsCancellable: AnyCancellable? = nil
     private weak var rpcManager: DiscordRPCManager? = nil
     private var desktopVoiceCancellables: Set<AnyCancellable> = []
     private var desktopVoiceSyncTask: Task<Void, Never>? = nil
     private var lastPushedVoiceChannelIds: [String] = []
+    private var webContentCrashTimestamps: [Date] = []
 
     private static let migratedZoom75Key = "TibaTibaNotch.MigratedDiscordZoom75.v3"
+    private static let maxWebContentCrashes = 3
+    private static let webContentCrashWindowSeconds: TimeInterval = 30.0
 
     private static var isRunningInTests: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -136,6 +139,7 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
             settingsStore.settings.discordWebZoom = DiscordOLEDStyle.defaultZoom
         }
         self.zoomLevel = DiscordOLEDStyle.clampedZoom(settingsStore.settings.discordWebZoom)
+        self.lastIdleSuspendMinutes = settingsStore.settings.discordIdleSuspendMinutes
         super.init()
 
         self.settingsCancellable = settingsStore.$settings
@@ -146,6 +150,15 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
                 if abs(self.zoomLevel - clamped) > 0.0001 {
                     self.zoomLevel = clamped
                     self.applyZoomToWebView()
+                }
+                if updated.discordIdleSuspendMinutes != self.lastIdleSuspendMinutes {
+                    self.lastIdleSuspendMinutes = updated.discordIdleSuspendMinutes
+                    if updated.discordIdleSuspendMinutes <= 0 {
+                        self.idleSuspendTask?.cancel()
+                        self.idleSuspendTask = nil
+                    } else if !self.isTabVisible {
+                        self.scheduleIdleSuspensionIfNeeded()
+                    }
                 }
             }
     }
@@ -182,14 +195,13 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
             return
         }
 
+        lastPushedVoiceChannelIds = []
         pushDesktopVoiceConfigToWebView()
 
         guard let guildId = activeLocation.guildId,
               !guildId.isEmpty,
               guildId != "@me",
               let rpc = rpcManager else {
-            lastPushedVoiceChannelIds = []
-            pushDesktopVoiceConfigToWebView()
             return
         }
 
@@ -215,6 +227,14 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
         webView?.evaluateJavaScript(script, completionHandler: nil)
     }
 
+    private func pushTabVisibilityToWebView() {
+        let visibleLiteral = isTabVisible ? "true" : "false"
+        webView?.evaluateJavaScript(
+            "window.__ttnSetTabVisible && window.__ttnSetTabVisible(\(visibleLiteral));",
+            completionHandler: nil
+        )
+    }
+
     // MARK: - Visibility & Lifecycle
 
     public func setTabVisible(_ visible: Bool) {
@@ -223,7 +243,9 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
             idleSuspendTask?.cancel()
             idleSuspendTask = nil
             ensureWebViewLoaded()
+            pushTabVisibilityToWebView()
         } else {
+            pushTabVisibilityToWebView()
             if appState.isTextInputActive {
                 appState.isTextInputActive = false
             }
@@ -248,14 +270,9 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
     }
 
     private func ensureWebViewLoaded() {
-        guard !Self.isRunningInTests else { return }
+        guard !Self.isRunningInTests, !isClearingSession else { return }
         microphoneAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        if let existing = webView {
-            if isSuspended {
-                isSuspended = false
-                isWebViewActive = true
-                existing.load(URLRequest(url: lastVisitedURL))
-            }
+        if webView != nil {
             return
         }
 
@@ -325,17 +342,6 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
         }
     }
 
-    public func goHome() {
-        lastVisitedURL = DiscordOLEDStyle.discordAppURL
-        loadError = nil
-        if let wv = webView {
-            isLoading = true
-            wv.load(URLRequest(url: DiscordOLEDStyle.discordAppURL))
-        } else if !Self.isRunningInTests {
-            ensureWebViewLoaded()
-        }
-    }
-
     public func openActiveLocationInDiscordDesktop(fallback: () -> Void) {
         let deepLink = activeLocation.deepLinkURL
             ?? DiscordOLEDStyle.desktopDeepLinkURL(from: currentURL ?? lastVisitedURL)
@@ -385,7 +391,7 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
             Task { @MainActor [weak self] in
                 _ = await Self.ensureAVCaptureAccess(for: .audio)
                 self?.refreshMicrophoneAuthorizationStatus()
-                if self?.microphoneAuthorizationStatus == .authorized {
+                if self?.microphoneAuthorizationStatus == .authorized, self?.webView != nil {
                     self?.reload()
                 }
             }
@@ -414,14 +420,7 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
         }
     }
 
-    public func suspendNow() {
-        idleSuspendTask?.cancel()
-        idleSuspendTask = nil
-
-        if let url = webView?.url, Self.isDiscordURL(url) {
-            lastVisitedURL = url
-        }
-
+    private func detachWebView() {
         if let wv = webView {
             wv.stopLoading()
             wv.navigationDelegate = nil
@@ -431,11 +430,21 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
             )
             wv.removeFromSuperview()
         }
-
         webView = nil
         isWebViewActive = false
         isInWebVoiceCall = false
         isLoading = false
+    }
+
+    public func suspendNow() {
+        idleSuspendTask?.cancel()
+        idleSuspendTask = nil
+
+        if let url = webView?.url, Self.isDiscordURL(url) {
+            lastVisitedURL = url
+        }
+
+        detachWebView()
         if hasLoadedOnce {
             isSuspended = true
         }
@@ -445,18 +454,32 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
     }
 
     public func clearWebSession() {
-        guard !Self.isRunningInTests else { return }
+        guard !Self.isRunningInTests, !isClearingSession else { return }
+        isClearingSession = true
+
+        idleSuspendTask?.cancel()
+        idleSuspendTask = nil
+        desktopVoiceSyncTask?.cancel()
+        desktopVoiceSyncTask = nil
+        detachWebView()
 
         lastVisitedURL = DiscordOLEDStyle.discordAppURL
+        currentURL = nil
+        pageTitle = ""
         hasLoadedOnce = false
         loadError = nil
-        webMentionCount = 0
-        webHasUnread = false
-        isInWebVoiceCall = false
         activeLocation = .empty
-        appState.discordMentionCount = 0
-        appState.discordUnreadCount = 0
+        if appState.discordMentionCount != 0 {
+            appState.discordMentionCount = 0
+        }
+        if appState.discordUnreadCount != 0 {
+            appState.discordUnreadCount = 0
+        }
         isSuspended = false
+        webContentCrashTimestamps.removeAll()
+        if appState.isTextInputActive {
+            appState.isTextInputActive = false
+        }
 
         let store = WKWebsiteDataStore.default()
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -467,13 +490,11 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
             store.removeData(ofTypes: types, for: discordRecords) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
+                    self.isClearingSession = false
                     self.currentURL = nil
                     self.pageTitle = ""
                     self.activeLocation = .empty
-                    if let wv = self.webView {
-                        self.isLoading = true
-                        wv.load(URLRequest(url: DiscordOLEDStyle.discordAppURL))
-                    } else if self.isTabVisible {
+                    if self.isTabVisible {
                         self.ensureWebViewLoaded()
                     }
                 }
@@ -490,21 +511,9 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
         settingsCancellable?.cancel()
         settingsCancellable = nil
         isTabVisible = false
+        isClearingSession = false
 
-        if let wv = webView {
-            wv.stopLoading()
-            wv.navigationDelegate = nil
-            wv.uiDelegate = nil
-            wv.configuration.userContentController.removeScriptMessageHandler(
-                forName: DiscordOLEDStyle.bridgeMessageHandlerName
-            )
-            wv.removeFromSuperview()
-        }
-
-        webView = nil
-        isWebViewActive = false
-        isInWebVoiceCall = false
-        isLoading = false
+        detachWebView()
         if appState.isTextInputActive {
             appState.isTextInputActive = false
         }
@@ -531,10 +540,14 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
             }
             pageTitle = title
             let parsed = DiscordOLEDStyle.parseUnreadFromTitle(title)
-            webMentionCount = parsed.mentionCount
-            webHasUnread = parsed.hasUnread
-            appState.discordMentionCount = parsed.mentionCount
-            appState.discordUnreadCount = parsed.hasUnread ? max(parsed.mentionCount, 1) : 0
+            let newMentionCount = parsed.mentionCount
+            if appState.discordMentionCount != newMentionCount {
+                appState.discordMentionCount = newMentionCount
+            }
+            let newUnreadCount = parsed.hasUnread ? max(parsed.mentionCount, 1) : 0
+            if appState.discordUnreadCount != newUnreadCount {
+                appState.discordUnreadCount = newUnreadCount
+            }
             activeLocation = DiscordOLEDStyle.parseActiveLocation(
                 title: title,
                 url: parsedURL ?? currentURL ?? lastVisitedURL
@@ -594,6 +607,7 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
         isLoading = false
         hasLoadedOnce = true
         loadError = nil
+        webContentCrashTimestamps.removeAll()
         if let url = webView.url, Self.isDiscordURL(url) {
             currentURL = url
             lastVisitedURL = url
@@ -606,6 +620,7 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
         webView.evaluateJavaScript(DiscordOLEDStyle.bridgeScript, completionHandler: nil)
         applyZoomToWebView()
         pushDesktopVoiceConfigToWebView()
+        pushTabVisibilityToWebView()
     }
 
     public func webView(
@@ -634,6 +649,16 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let now = Date()
+        webContentCrashTimestamps.removeAll { now.timeIntervalSince($0) > Self.webContentCrashWindowSeconds }
+        webContentCrashTimestamps.append(now)
+
+        if webContentCrashTimestamps.count > Self.maxWebContentCrashes {
+            isLoading = false
+            loadError = "Discord Web stopped unexpectedly multiple times. Click Retry to reload."
+            return
+        }
+
         isLoading = true
         loadError = nil
         webView.load(URLRequest(url: lastVisitedURL))
@@ -662,7 +687,9 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
             if DiscordOLEDStyle.shouldOpenExternally(url) {
                 NSWorkspace.shared.open(url)
             } else {
@@ -692,7 +719,29 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
             Task { @MainActor [weak self] in
                 completionHandler(selectedURLs)
                 guard let self = self else { return }
-                self.appState.isTextInputActive = false
+                guard self.isTabVisible && self.appState.notchState == .expandedDiscord,
+                      let wv = self.webView else {
+                    self.appState.isTextInputActive = false
+                    return
+                }
+                let js = """
+                (function() {
+                    var el = document.activeElement;
+                    if (!el || el.nodeType !== 1) return false;
+                    var tag = el.tagName;
+                    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+                    if (el.isContentEditable) return true;
+                    if (typeof el.closest === 'function' && el.closest('[contenteditable="true"], [role="textbox"]')) return true;
+                    return false;
+                })();
+                """
+                let result = try? await wv.evaluateJavaScript(js)
+                guard !Task.isCancelled else { return }
+                if self.isTabVisible && self.appState.notchState == .expandedDiscord {
+                    self.appState.isTextInputActive = (result as? Bool) ?? false
+                } else {
+                    self.appState.isTextInputActive = false
+                }
             }
         }
     }
@@ -704,7 +753,8 @@ public final class DiscordWebViewManager: NSObject, ObservableObject, WKNavigati
         type: WKMediaCaptureType,
         decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void
     ) {
-        guard DiscordOLEDStyle.shouldGrantMediaCapture(forHost: origin.host) else {
+        guard origin.protocol.lowercased() == "https",
+              DiscordOLEDStyle.shouldGrantMediaCapture(forHost: origin.host) else {
             decisionHandler(.deny)
             return
         }

@@ -66,20 +66,17 @@ public struct MiniDiscordView: View {
     @ObservedObject var webManager: DiscordWebViewManager
     @ObservedObject var manager: DiscordRPCManager
     @ObservedObject var appState: AppState
-    @ObservedObject var settingsStore: SettingsStore
     private let onOpenSettings: () -> Void
 
     public init(
         webManager: DiscordWebViewManager,
         manager: DiscordRPCManager,
         appState: AppState,
-        settingsStore: SettingsStore,
         onOpenSettings: @escaping () -> Void
     ) {
         self.webManager = webManager
         self.manager = manager
         self.appState = appState
-        self.settingsStore = settingsStore
         self.onOpenSettings = onOpenSettings
     }
 
