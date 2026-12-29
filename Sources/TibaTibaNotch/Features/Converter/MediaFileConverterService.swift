@@ -31,13 +31,24 @@ public enum MediaFileConverterService {
             attributes: nil
         )
 
+        var succeeded = false
+        defer {
+            if !succeeded && outputURL.standardizedFileURL.path != inputURL.standardizedFileURL.path {
+                try? fm.removeItem(at: outputURL)
+            }
+        }
+
         let duration = await probeDuration(
             inputURL: inputURL,
-            customBinaryPaths: customBinaryPaths
+            customBinaryPaths: customBinaryPaths,
+            registerProcess: registerProcess
         )
 
         // Probe available ffmpeg encoders for graceful fallbacks (e.g., libvorbis -> libopus).
-        let encoders = await queryAvailableEncoders(ffmpegPath: ffmpegPath)
+        let encoders = await BinaryLocator.ffmpegEncoders(
+            ffmpegPath: ffmpegPath,
+            registerProcess: registerProcess
+        )
 
         // Special 2-pass palette Video -> GIF workflow
         if targetFormat.id == "gif" {
@@ -50,10 +61,11 @@ public enum MediaFileConverterService {
                 onProgress: onProgress,
                 registerProcess: registerProcess
             )
+            succeeded = true
             return
         }
 
-        let arguments = buildArguments(
+        let arguments = try buildArguments(
             inputURL: inputURL,
             outputURL: outputURL,
             sourceFormat: sourceFormat,
@@ -64,11 +76,12 @@ public enum MediaFileConverterService {
 
         onProgress(0.02)
 
+        let progressParser = ProgressParser(duration: duration)
         let result = try await ConverterProcessRunner.run(
             executablePath: ffmpegPath,
             arguments: arguments,
             onStdoutLine: { line in
-                if let progress = parseProgress(line: line, duration: duration) {
+                if let progress = progressParser.parse(line: line) {
                     onProgress(progress)
                 }
             },
@@ -76,7 +89,6 @@ public enum MediaFileConverterService {
         )
 
         if result.exitCode != 0 {
-            try? fm.removeItem(at: outputURL)
             throw ConverterError.processFailed(
                 tool: "ffmpeg",
                 exitCode: result.exitCode,
@@ -84,6 +96,7 @@ public enum MediaFileConverterService {
             )
         }
 
+        succeeded = true
         onProgress(1.0)
     }
 
@@ -119,12 +132,13 @@ public enum MediaFileConverterService {
             width = 400
         }
 
-        let filterBase = "fps=\(fps),scale=\(width):-1:flags=lanczos"
+        let filterBase = "fps=\(fps),scale='min(\(width),iw)':-1:flags=lanczos"
 
         // Pass 1: Palette generation (0% -> 40%)
         onProgress(0.02)
         let pass1Args = [
             "-y",
+            "-protocol_whitelist", "file,pipe",
             "-i", inputURL.path,
             "-vf", "\(filterBase),palettegen=stats_mode=diff",
             "-progress", "pipe:1",
@@ -132,11 +146,12 @@ public enum MediaFileConverterService {
             paletteURL.path
         ]
 
+        let pass1Parser = ProgressParser(duration: duration)
         let pass1 = try await ConverterProcessRunner.run(
             executablePath: ffmpegPath,
             arguments: pass1Args,
             onStdoutLine: { line in
-                if let progress = parseProgress(line: line, duration: duration) {
+                if let progress = pass1Parser.parse(line: line) {
                     onProgress(min(0.39, progress * 0.4))
                 }
             },
@@ -157,7 +172,9 @@ public enum MediaFileConverterService {
         // Pass 2: Palette application (40% -> 100%)
         let pass2Args = [
             "-y",
+            "-protocol_whitelist", "file,pipe",
             "-i", inputURL.path,
+            "-protocol_whitelist", "file,pipe",
             "-i", paletteURL.path,
             "-lavfi", "\(filterBase) [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
             "-progress", "pipe:1",
@@ -165,11 +182,12 @@ public enum MediaFileConverterService {
             outputURL.path
         ]
 
+        let pass2Parser = ProgressParser(duration: duration)
         let pass2 = try await ConverterProcessRunner.run(
             executablePath: ffmpegPath,
             arguments: pass2Args,
             onStdoutLine: { line in
-                if let progress = parseProgress(line: line, duration: duration) {
+                if let progress = pass2Parser.parse(line: line) {
                     onProgress(min(0.99, 0.4 + progress * 0.6))
                 }
             },
@@ -177,7 +195,6 @@ public enum MediaFileConverterService {
         )
 
         if pass2.exitCode != 0 {
-            try? fm.removeItem(at: outputURL)
             throw ConverterError.processFailed(
                 tool: "ffmpeg (paletteuse)",
                 exitCode: pass2.exitCode,
@@ -197,13 +214,12 @@ public enum MediaFileConverterService {
         targetFormat: FileFormat,
         preset: QualityPreset,
         encoders: Set<String>
-    ) -> [String] {
+    ) throws -> [String] {
         var args: [String] = [
             "-y",
+            "-protocol_whitelist", "file,pipe",
             "-i", inputURL.path
         ]
-
-        let isSourceGIF = (sourceFormat?.id == "gif") || inputURL.pathExtension.lowercased() == "gif"
 
         switch targetFormat.id {
         // Video Targets
@@ -219,10 +235,8 @@ public enum MediaFileConverterService {
                 let bitrate = preset == .lossless ? "8M" : (preset == .balanced ? "4M" : "2M")
                 args.append(contentsOf: ["-b:v", bitrate])
             }
-            if isSourceGIF {
-                args.append(contentsOf: ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
-            }
             args.append(contentsOf: [
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
                 "-c:a", aCodec,
@@ -240,10 +254,8 @@ public enum MediaFileConverterService {
                 let bitrate = preset == .lossless ? "7M" : (preset == .balanced ? "3500k" : "1800k")
                 args.append(contentsOf: ["-b:v", bitrate, "-tag:v", "hvc1"])
             }
-            if isSourceGIF {
-                args.append(contentsOf: ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
-            }
             args.append(contentsOf: [
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
                 "-c:a", aCodec,
@@ -258,10 +270,8 @@ public enum MediaFileConverterService {
                 let crf = preset == .lossless ? "16" : (preset == .balanced ? "22" : "28")
                 args.append(contentsOf: ["-crf", crf, "-preset", "medium"])
             }
-            if isSourceGIF {
-                args.append(contentsOf: ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
-            }
             args.append(contentsOf: [
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 "-pix_fmt", "yuv420p",
                 "-c:a", aCodec,
                 "-b:a", audioBitrate(for: preset, high: "256k", mid: "192k", low: "128k")
@@ -360,7 +370,10 @@ public enum MediaFileConverterService {
             ])
 
         default:
-            break
+            throw ConverterError.unsupportedConversion(
+                source: sourceFormat?.displayName ?? inputURL.pathExtension.uppercased(),
+                target: targetFormat.displayName
+            )
         }
 
         args.append(contentsOf: [
@@ -389,9 +402,11 @@ public enum MediaFileConverterService {
 
     private static func probeDuration(
         inputURL: URL,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)?
     ) async -> Double? {
-        guard let ffprobePath = BinaryLocator.locate("ffprobe", customPaths: customBinaryPaths) else {
+        let ffprobePath = resolveFFprobePath(customBinaryPaths: customBinaryPaths)
+        guard let ffprobePath = ffprobePath else {
             return nil
         }
 
@@ -399,10 +414,12 @@ public enum MediaFileConverterService {
             executablePath: ffprobePath,
             arguments: [
                 "-v", "error",
+                "-protocol_whitelist", "file,pipe",
                 "-show_entries", "format=duration",
                 "-of", "default=noprint_wrappers=1:nokey=1",
                 inputURL.path
-            ]
+            ],
+            registerProcess: registerProcess
         )
 
         guard let output = result?.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -415,50 +432,81 @@ public enum MediaFileConverterService {
         return seconds
     }
 
-    private static func queryAvailableEncoders(ffmpegPath: String) async -> Set<String> {
-        guard let result = try? await ConverterProcessRunner.run(
-            executablePath: ffmpegPath,
-            arguments: ["-hide_banner", "-encoders"]
-        ) else {
-            return []
+    private static func resolveFFprobePath(customBinaryPaths: [String: String]) -> String? {
+        let explicitFFprobe = customBinaryPaths["ffprobe"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !explicitFFprobe.isEmpty,
+           let located = BinaryLocator.locate("ffprobe", customPaths: customBinaryPaths) {
+            return located
         }
 
-        var encoders: Set<String> = []
-        let lines = (result.stdout + "\n" + result.stderr).split(separator: "\n")
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            // Format: " V..... libx264  description..."
-            let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-            if parts.count >= 2 && parts[0].count == 6 {
-                encoders.insert(String(parts[1]))
+        let customFFmpeg = customBinaryPaths["ffmpeg"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !customFFmpeg.isEmpty,
+           let locatedFFmpeg = BinaryLocator.locate("ffmpeg", customPaths: customBinaryPaths) {
+            let sibling = URL(fileURLWithPath: locatedFFmpeg)
+                .deletingLastPathComponent()
+                .appendingPathComponent("ffprobe")
+                .path
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: sibling, isDirectory: &isDir),
+               !isDir.boolValue,
+               FileManager.default.isExecutableFile(atPath: sibling) {
+                return sibling
             }
         }
-        return encoders
+
+        return BinaryLocator.locate("ffprobe", customPaths: customBinaryPaths)
     }
 
-    private static func parseProgress(line: String, duration: Double?) -> Double? {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed == "progress=end" {
-            return 1.0
+    private final class ProgressParser: @unchecked Sendable {
+        private let duration: Double?
+        private let lock = NSLock()
+        private var seenOutTimeUSInBlock = false
+
+        init(duration: Double?) {
+            self.duration = duration
         }
 
-        guard let duration = duration, duration > 0 else {
+        func parse(line: String) -> Double? {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "progress=end" {
+                lock.lock()
+                seenOutTimeUSInBlock = false
+                lock.unlock()
+                return 1.0
+            }
+            if trimmed == "progress=continue" {
+                lock.lock()
+                seenOutTimeUSInBlock = false
+                lock.unlock()
+                return nil
+            }
+
+            guard let duration = duration, duration > 0 else {
+                return nil
+            }
+
+            if trimmed.hasPrefix("out_time_us=") {
+                let valueStr = trimmed.dropFirst("out_time_us=".count)
+                lock.lock()
+                seenOutTimeUSInBlock = true
+                lock.unlock()
+                if let micros = Double(valueStr), micros >= 0 {
+                    return min(0.99, max(0.0, (micros / 1_000_000.0) / duration))
+                }
+            } else if trimmed.hasPrefix("out_time_ms=") {
+                lock.lock()
+                let alreadySawUS = seenOutTimeUSInBlock
+                lock.unlock()
+                guard !alreadySawUS else { return nil }
+
+                // Note: ffmpeg writes microseconds in out_time_ms as well.
+                let valueStr = trimmed.dropFirst("out_time_ms=".count)
+                if let micros = Double(valueStr), micros >= 0 {
+                    return min(0.99, max(0.0, (micros / 1_000_000.0) / duration))
+                }
+            }
+
             return nil
         }
-
-        if trimmed.hasPrefix("out_time_us=") {
-            let valueStr = trimmed.dropFirst("out_time_us=".count)
-            if let micros = Double(valueStr), micros >= 0 {
-                return min(0.99, max(0.0, (micros / 1_000_000.0) / duration))
-            }
-        } else if trimmed.hasPrefix("out_time_ms=") {
-            // Note: ffmpeg writes microseconds in out_time_ms as well.
-            let valueStr = trimmed.dropFirst("out_time_ms=".count)
-            if let micros = Double(valueStr), micros >= 0 {
-                return min(0.99, max(0.0, (micros / 1_000_000.0) / duration))
-            }
-        }
-
-        return nil
     }
 }

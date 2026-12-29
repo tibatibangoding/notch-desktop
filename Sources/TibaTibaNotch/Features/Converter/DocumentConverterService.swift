@@ -10,7 +10,8 @@ public enum DocumentConverterService {
         outputURL: URL,
         sourceFormat: FileFormat?,
         targetFormat: FileFormat,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
 
@@ -24,6 +25,13 @@ public enum DocumentConverterService {
             withIntermediateDirectories: true,
             attributes: nil
         )
+
+        var succeeded = false
+        defer {
+            if !succeeded && outputURL.standardizedFileURL.path != inputURL.standardizedFileURL.path {
+                try? fm.removeItem(at: outputURL)
+            }
+        }
 
         let source = sourceFormat ?? FormatRegistry.detectFormat(for: inputURL)
         guard let sourceID = source?.id else {
@@ -41,14 +49,16 @@ public enum DocumentConverterService {
             outputURL: outputURL,
             sourceID: sourceID,
             targetID: targetID,
-            customBinaryPaths: customBinaryPaths
+            customBinaryPaths: customBinaryPaths,
+            registerProcess: registerProcess
         ) {
+            succeeded = true
             return
         }
 
-        // 2. Try pandoc when installed for rich prose formats
+        // 2. Try pandoc when installed for rich prose formats (skip guaranteed-failing .txt targets)
         let proseSet: Set<String> = ["md", "docx", "html", "txt", "pdf"]
-        if proseSet.contains(sourceID), proseSet.contains(targetID), sourceID != "pdf" {
+        if proseSet.contains(sourceID), proseSet.contains(targetID), sourceID != "pdf", targetID != "txt" {
             if let pandocPath = BinaryLocator.locate("pandoc", customPaths: customBinaryPaths) {
                 var args = [inputURL.path, "-o", outputURL.path]
                 if targetID == "html" {
@@ -56,11 +66,14 @@ public enum DocumentConverterService {
                 }
                 let result = try await ConverterProcessRunner.run(
                     executablePath: pandocPath,
-                    arguments: args
+                    arguments: args,
+                    registerProcess: registerProcess
                 )
                 if result.exitCode == 0 && fm.fileExists(atPath: outputURL.path) {
+                    succeeded = true
                     return
                 }
+                try? fm.removeItem(at: outputURL)
                 // If pandoc fails (e.g., missing LaTeX engine for PDF), fall through to native fallback!
             }
         }
@@ -86,7 +99,8 @@ public enum DocumentConverterService {
                 inputURL: tempTXT,
                 outputURL: outputURL,
                 format: "docx",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
 
         // Markdown -> HTML / TXT / DOCX / PDF
@@ -109,14 +123,18 @@ public enum DocumentConverterService {
                 inputURL: tempHTML,
                 outputURL: outputURL,
                 format: "docx",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
 
         case ("md", "pdf"):
             let markdown = try readUTF8(from: inputURL)
             let html = renderMarkdownToHTML(markdown, title: inputURL.deletingPathExtension().lastPathComponent)
-            let attributed = makeAttributedString(fromHTML: html) ?? makePlainAttributedString(stripMarkdownToPlainText(markdown))
-            try writeAttributedStringToPDF(attributed, to: outputURL)
+            try await renderHTMLToPDF(
+                html: html,
+                fallbackPlainText: stripMarkdownToPlainText(markdown),
+                to: outputURL
+            )
 
         // HTML -> TXT / MD / DOCX / PDF
         case ("html", "txt"), ("html", "md"):
@@ -125,8 +143,15 @@ public enum DocumentConverterService {
                     inputURL: inputURL,
                     outputURL: outputURL,
                     format: "txt",
-                    customBinaryPaths: customBinaryPaths
+                    customBinaryPaths: customBinaryPaths,
+                    registerProcess: registerProcess
                 )
+            } catch let error as ConverterError {
+                if case .cancelled = error { throw error }
+                let html = try readUTF8(from: inputURL)
+                try writeUTF8(stripHTMLTags(html), to: outputURL)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 let html = try readUTF8(from: inputURL)
                 try writeUTF8(stripHTMLTags(html), to: outputURL)
@@ -137,13 +162,17 @@ public enum DocumentConverterService {
                 inputURL: inputURL,
                 outputURL: outputURL,
                 format: "docx",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
 
         case ("html", "pdf"):
             let html = try readUTF8(from: inputURL)
-            let attributed = makeAttributedString(fromHTML: html) ?? makePlainAttributedString(stripHTMLTags(html))
-            try writeAttributedStringToPDF(attributed, to: outputURL)
+            try await renderHTMLToPDF(
+                html: html,
+                fallbackPlainText: stripHTMLTags(html),
+                to: outputURL
+            )
 
         // TXT -> HTML / MD / DOCX / PDF
         case ("txt", "html"):
@@ -159,7 +188,8 @@ public enum DocumentConverterService {
                 inputURL: inputURL,
                 outputURL: outputURL,
                 format: "docx",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
 
         case ("txt", "pdf"):
@@ -172,7 +202,8 @@ public enum DocumentConverterService {
                 inputURL: inputURL,
                 outputURL: outputURL,
                 format: "html",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
 
         case ("docx", "txt"), ("docx", "md"):
@@ -180,7 +211,8 @@ public enum DocumentConverterService {
                 inputURL: inputURL,
                 outputURL: outputURL,
                 format: "txt",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
 
         case ("docx", "pdf"):
@@ -190,11 +222,15 @@ public enum DocumentConverterService {
                 inputURL: inputURL,
                 outputURL: tempHTML,
                 format: "html",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             let html = try readUTF8(from: tempHTML)
-            let attributed = makeAttributedString(fromHTML: html) ?? makePlainAttributedString(stripHTMLTags(html))
-            try writeAttributedStringToPDF(attributed, to: outputURL)
+            try await renderHTMLToPDF(
+                html: html,
+                fallbackPlainText: stripHTMLTags(html),
+                to: outputURL
+            )
 
         default:
             throw ConverterError.unsupportedConversion(
@@ -202,6 +238,8 @@ public enum DocumentConverterService {
                 target: targetFormat.displayName
             )
         }
+
+        succeeded = true
     }
 
     // MARK: - Structured / Tabular Data Handlers
@@ -211,7 +249,8 @@ public enum DocumentConverterService {
         outputURL: URL,
         sourceID: String,
         targetID: String,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)?
     ) async throws -> Bool {
         let fm = FileManager.default
 
@@ -233,7 +272,8 @@ public enum DocumentConverterService {
                 script: Self.jsonToYAMLPythonScript,
                 arguments: [inputURL.path, outputURL.path],
                 toolLabel: "python3 (json->yaml)",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             return true
 
@@ -242,7 +282,8 @@ public enum DocumentConverterService {
                 script: Self.yamlToJSONPythonScript,
                 arguments: [inputURL.path, outputURL.path],
                 toolLabel: "python3 (yaml->json)",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             return true
 
@@ -251,7 +292,8 @@ public enum DocumentConverterService {
                 script: Self.csvToXLSXPythonScript,
                 arguments: [inputURL.path, outputURL.path],
                 toolLabel: "python3 (csv->xlsx)",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             return true
 
@@ -260,7 +302,8 @@ public enum DocumentConverterService {
                 script: Self.xlsxToCSVPythonScript,
                 arguments: [inputURL.path, outputURL.path],
                 toolLabel: "python3 (xlsx->csv)",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             return true
 
@@ -271,7 +314,8 @@ public enum DocumentConverterService {
                 script: Self.xlsxToCSVPythonScript,
                 arguments: [inputURL.path, tempCSV.path],
                 toolLabel: "python3 (xlsx->csv)",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             let csv = try readUTF8(from: tempCSV)
             let jsonData = try convertCSVToJSON(csv)
@@ -288,7 +332,8 @@ public enum DocumentConverterService {
                 script: Self.csvToXLSXPythonScript,
                 arguments: [tempCSV.path, outputURL.path],
                 toolLabel: "python3 (csv->xlsx)",
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             return true
 
@@ -314,7 +359,8 @@ public enum DocumentConverterService {
         inputURL: URL,
         outputURL: URL,
         format: String,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)?
     ) async throws {
         guard let textutilPath = BinaryLocator.locate("textutil", customPaths: customBinaryPaths) else {
             throw ConverterError.binaryMissing(
@@ -325,7 +371,8 @@ public enum DocumentConverterService {
 
         let result = try await ConverterProcessRunner.run(
             executablePath: textutilPath,
-            arguments: ["-convert", format, "-output", outputURL.path, inputURL.path]
+            arguments: ["-convert", format, "-output", outputURL.path, inputURL.path],
+            registerProcess: registerProcess
         )
 
         if result.exitCode != 0 {
@@ -341,7 +388,8 @@ public enum DocumentConverterService {
         script: String,
         arguments: [String],
         toolLabel: String,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)?
     ) async throws {
         guard let pythonPath = BinaryLocator.locate("python3", customPaths: customBinaryPaths) else {
             throw ConverterError.binaryMissing(
@@ -355,7 +403,8 @@ public enum DocumentConverterService {
 
         let result = try await ConverterProcessRunner.run(
             executablePath: pythonPath,
-            arguments: args
+            arguments: args,
+            registerProcess: registerProcess
         )
 
         if result.exitCode != 0 {
@@ -377,9 +426,11 @@ public enum DocumentConverterService {
         var pages: [String] = []
         pages.reserveCapacity(document.pageCount)
         for index in 0..<document.pageCount {
-            if let pageText = document.page(at: index)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !pageText.isEmpty {
-                pages.append(pageText)
+            autoreleasepool {
+                if let pageText = document.page(at: index)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !pageText.isEmpty {
+                    pages.append(pageText)
+                }
             }
         }
         return pages.joined(separator: "\n\n")
@@ -401,38 +452,84 @@ public enum DocumentConverterService {
         let totalLength = attributed.length
 
         if totalLength == 0 {
-            context.beginPage(mediaBox: &mediaBox)
-            context.endPage()
+            autoreleasepool {
+                context.beginPage(mediaBox: &mediaBox)
+                context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                context.fill(pageRect)
+                context.endPage()
+            }
             context.closePDF()
             return
         }
 
+        let nsText = attributed.string as NSString
+        let maxPages = max(500, totalLength)
+        var pageCount = 0
         var currentRange = CFRange(location: 0, length: 0)
-        while currentRange.location < totalLength {
-            context.beginPage(mediaBox: &mediaBox)
-            let path = CGPath(rect: contentRect, transform: nil)
-            let frame = CTFramesetterCreateFrame(framesetter, currentRange, path, nil)
-            CTFrameDraw(frame, context)
 
-            let visibleRange = CTFrameGetVisibleStringRange(frame)
-            context.endPage()
+        while currentRange.location < totalLength && pageCount < maxPages {
+            pageCount += 1
+            let advanced: Int = autoreleasepool {
+                context.beginPage(mediaBox: &mediaBox)
+                context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                context.fill(pageRect)
 
-            if visibleRange.length <= 0 {
-                break
+                let path = CGPath(rect: contentRect, transform: nil)
+                let frame = CTFramesetterCreateFrame(framesetter, currentRange, path, nil)
+                CTFrameDraw(frame, context)
+
+                let visibleRange = CTFrameGetVisibleStringRange(frame)
+                context.endPage()
+
+                if visibleRange.length > 0 {
+                    return visibleRange.length
+                }
+                // Guard against infinite loop or truncation on oversized glyphs/elements.
+                let charRange = nsText.rangeOfComposedCharacterSequence(at: currentRange.location)
+                return max(1, charRange.length)
             }
-            currentRange.location += visibleRange.length
+            currentRange.location += advanced
         }
 
         context.closePDF()
     }
 
+    @MainActor
+    private static func renderHTMLToPDF(
+        html: String,
+        fallbackPlainText: String,
+        to outputURL: URL
+    ) throws {
+        let attributed = makeAttributedString(fromHTML: html) ?? makePlainAttributedString(fallbackPlainText)
+        try writeAttributedStringToPDF(attributed, to: outputURL)
+    }
+
+    @MainActor
     private static func makeAttributedString(fromHTML html: String) -> NSAttributedString? {
-        guard let data = html.data(using: .utf8) else { return nil }
+        let sanitized = sanitizeHTMLForRendering(html)
+        guard let data = sanitized.data(using: .utf8) else { return nil }
         let options: [NSAttributedString.DocumentReadingOptionKey: Any] = [
             .documentType: NSAttributedString.DocumentType.html,
             .characterEncoding: String.Encoding.utf8.rawValue
         ]
         return try? NSAttributedString(data: data, options: options, documentAttributes: nil)
+    }
+
+    private static func sanitizeHTMLForRendering(_ html: String) -> String {
+        var output = html
+        // Remove active/embedded/external tags
+        output = replacingRegex(Self.dangerousHTMLBlockRegex, in: output) { _ in "" }
+        output = replacingRegex(Self.dangerousHTMLVoidTagRegex, in: output) { _ in "" }
+        // Remove external/file <img> elements
+        output = replacingRegex(Self.externalImgTagRegex, in: output) { _ in "" }
+        // Block CSS @import and url(http/https///file://...)
+        output = replacingRegex(Self.cssImportRegex, in: output) { _ in "" }
+        output = replacingRegex(Self.cssExternalURLRegex, in: output) { _ in "url()" }
+        // Strip remaining file:// attribute references
+        output = replacingRegex(Self.fileSchemeAttrRegex, in: output) { groups in
+            "\(groups[1])=\"\""
+        }
+        return output
     }
 
     private static func makePlainAttributedString(_ text: String) -> NSAttributedString {
@@ -590,6 +687,9 @@ public enum DocumentConverterService {
                 }
                 if let str = raw as? String {
                     return escapeCSVField(str)
+                }
+                if let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    return num.boolValue ? "true" : "false"
                 }
                 if JSONSerialization.isValidJSONObject(raw),
                    let nested = try? JSONSerialization.data(withJSONObject: raw, options: []),
@@ -763,31 +863,86 @@ public enum DocumentConverterService {
 
         // Extract inline code segments first to avoid formatting inside code.
         var codePlaceholders: [String] = []
-        text = replacingRegex(pattern: "`([^`]+)`", in: text) { groups in
+        text = replacingRegex(Self.inlineCodeRegex, in: text) { groups in
             let token = "\u{0000}CODE\(codePlaceholders.count)\u{0000}"
             codePlaceholders.append("<code>\(groups[1])</code>")
             return token
         }
 
-        // Links [label](url)
-        text = replacingRegex(pattern: "\\[([^\\]]+)\\]\\(([^\\)]+)\\)", in: text) { groups in
-            "<a href=\"\(groups[2])\">\(groups[1])</a>"
+        // Replace links with opaque placeholders BEFORE bold/italic regexes
+        // so underscores/asterisks inside URLs are never mangled.
+        var linkPlaceholders: [String] = []
+        text = replacingRegex(Self.markdownLinkRegex, in: text) { groups in
+            let label = groups[1]
+            let rawHref = groups[2]
+            let token = "\u{0000}LINK\(linkPlaceholders.count)\u{0000}"
+            if isSafeMarkdownURL(rawHref) {
+                linkPlaceholders.append("<a href=\"\(rawHref)\">\(label)</a>")
+            } else {
+                linkPlaceholders.append(label)
+            }
+            return token
         }
 
         // Bold **text** and __text__
-        text = replacingRegex(pattern: "\\*\\*(.+?)\\*\\*", in: text) { "<strong>\($0[1])</strong>" }
-        text = replacingRegex(pattern: "__(.+?)__", in: text) { "<strong>\($0[1])</strong>" }
+        text = replacingRegex(Self.boldAsteriskRegex, in: text) { "<strong>\($0[1])</strong>" }
+        text = replacingRegex(Self.boldUnderscoreRegex, in: text) { "<strong>\($0[1])</strong>" }
 
         // Italic *text* and _text_
-        text = replacingRegex(pattern: "\\*([^*]+)\\*", in: text) { "<em>\($0[1])</em>" }
-        text = replacingRegex(pattern: "(?<!\\w)_([^_]+)_(?!\\w)", in: text) { "<em>\($0[1])</em>" }
+        text = replacingRegex(Self.italicAsteriskRegex, in: text) { "<em>\($0[1])</em>" }
+        text = replacingRegex(Self.italicUnderscoreRegex, in: text) { "<em>\($0[1])</em>" }
 
-        // Restore inline code
+        // Restore links, then inline code.
+        for (idx, html) in linkPlaceholders.enumerated() {
+            text = text.replacingOccurrences(of: "\u{0000}LINK\(idx)\u{0000}", with: html)
+        }
         for (idx, html) in codePlaceholders.enumerated() {
             text = text.replacingOccurrences(of: "\u{0000}CODE\(idx)\u{0000}", with: html)
         }
 
         return text
+    }
+
+    private static func isSafeMarkdownURL(_ escapedURL: String) -> Bool {
+        // Unescape minimal HTML entities and strip whitespace/control chars before scheme inspection.
+        let unescaped = escapedURL
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+        let compactScalars = unescaped.unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar) && scalar.value >= 0x20
+        }
+        let cleaned = String(String.UnicodeScalarView(compactScalars)).lowercased()
+        guard !cleaned.isEmpty else { return false }
+
+        if cleaned.hasPrefix("http://")
+            || cleaned.hasPrefix("https://")
+            || cleaned.hasPrefix("mailto:")
+            || cleaned.hasPrefix("#") {
+            return true
+        }
+
+        // Explicitly reject dangerous schemes even if malformed.
+        if cleaned.hasPrefix("javascript:")
+            || cleaned.hasPrefix("data:")
+            || cleaned.hasPrefix("vbscript:")
+            || cleaned.hasPrefix("file:") {
+            return false
+        }
+
+        // Allow relative URLs (no colon before first '/', '?', or '#').
+        if let colonIndex = cleaned.firstIndex(of: ":") {
+            let firstDelimiter = [cleaned.firstIndex(of: "/"), cleaned.firstIndex(of: "?"), cleaned.firstIndex(of: "#")]
+                .compactMap { $0 }
+                .min()
+            if let delimiter = firstDelimiter, delimiter < colonIndex {
+                return true
+            }
+            return false
+        }
+        return true
     }
 
     private static func stripMarkdownToPlainText(_ markdown: String) -> String {
@@ -797,10 +952,10 @@ public enum DocumentConverterService {
 
     private static func stripHTMLTags(_ html: String) -> String {
         var output = html
-        output = replacingRegex(pattern: "(?is)<(script|style)[^>]*>.*?</\\1>", in: output) { _ in "" }
-        output = replacingRegex(pattern: "(?i)<br\\s*/?>", in: output) { _ in "\n" }
-        output = replacingRegex(pattern: "(?i)</(p|div|h[1-6]|li|tr|blockquote|pre)>", in: output) { _ in "\n" }
-        output = replacingRegex(pattern: "<[^>]+>", in: output) { _ in "" }
+        output = replacingRegex(Self.scriptOrStyleBlockRegex, in: output) { _ in "" }
+        output = replacingRegex(Self.brTagRegex, in: output) { _ in "\n" }
+        output = replacingRegex(Self.closingBlockTagRegex, in: output) { _ in "\n" }
+        output = replacingRegex(Self.anyTagRegex, in: output) { _ in "" }
         output = output
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")
@@ -862,14 +1017,37 @@ public enum DocumentConverterService {
         """
     }
 
+    // MARK: - Compiled Regex Cache
+
+    private static let inlineCodeRegex = compileRegex("`([^`]+)`")
+    private static let markdownLinkRegex = compileRegex("\\[([^\\]]+)\\]\\(([^\\)]+)\\)")
+    private static let boldAsteriskRegex = compileRegex("\\*\\*(.+?)\\*\\*")
+    private static let boldUnderscoreRegex = compileRegex("__(.+?)__")
+    private static let italicAsteriskRegex = compileRegex("\\*([^*]+)\\*")
+    private static let italicUnderscoreRegex = compileRegex("(?<!\\w)_([^_]+)_(?!\\w)")
+    private static let scriptOrStyleBlockRegex = compileRegex("(?is)<(script|style)[^>]*>.*?</\\1>")
+    private static let brTagRegex = compileRegex("(?i)<br\\s*/?>")
+    private static let closingBlockTagRegex = compileRegex("(?i)</(p|div|h[1-6]|li|tr|blockquote|pre)>")
+    private static let anyTagRegex = compileRegex("<[^>]+>")
+
+    // HTML sanitization regexes (block remote fetches & active content in NSAttributedString HTML loader)
+    private static let dangerousHTMLBlockRegex = compileRegex("(?is)<(script|iframe|object)[^>]*>.*?</\\1>")
+    private static let dangerousHTMLVoidTagRegex = compileRegex("(?is)<(script|iframe|object|embed|link|base)[^>]*?/?>")
+    private static let externalImgTagRegex = compileRegex("(?is)<img\\b[^>]*\\bsrc\\s*=\\s*[\"']?\\s*(https?:|//|file:)[^>]*>")
+    private static let cssImportRegex = compileRegex("(?is)@import\\s+[^;]+;")
+    private static let cssExternalURLRegex = compileRegex("(?is)url\\(\\s*[\"']?\\s*(https?:|//|file:)[^)]*\\)")
+    private static let fileSchemeAttrRegex = compileRegex("(?is)\\b(src|href|background|poster)\\s*=\\s*[\"']?\\s*file://[^\\s\"'>]*[\"']?")
+
+    private static func compileRegex(_ pattern: String) -> NSRegularExpression {
+        // Patterns are static literals verified at compile/test time.
+        try! NSRegularExpression(pattern: pattern, options: [])
+    }
+
     private static func replacingRegex(
-        pattern: String,
+        _ regex: NSRegularExpression,
         in text: String,
         transform: ([String]) -> String
     ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            return text
-        }
         let nsText = text as NSString
         let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
         guard !matches.isEmpty else { return text }
@@ -1003,6 +1181,8 @@ src, dst = sys.argv[1], sys.argv[2]
 with open(src, 'r', encoding='utf-8') as f:
     raw_lines = f.read().splitlines()
 
+BLOCK_HEADER_RE = re.compile(r'^([|>])([+-]?[1-9]?|[1-9]?[+-]?)$')
+
 def strip_comment(line):
     in_s = False
     in_d = False
@@ -1043,6 +1223,17 @@ def split_kv(text):
                 return text[:i].strip(), text[i + 1:].strip()
     return None
 
+def parse_block_header(val):
+    m = BLOCK_HEADER_RE.match(val.strip())
+    if not m:
+        return None
+    style = m.group(1)
+    mods = m.group(2) or ''
+    chomp = '-' if '-' in mods else ('+' if '+' in mods else '')
+    digits = ''.join(ch for ch in mods if ch.isdigit())
+    indent_hint = int(digits) if digits else None
+    return style, chomp, indent_hint
+
 def parse_scalar(val):
     v = val.strip()
     if v == '' or v in ('null', 'Null', 'NULL', '~'):
@@ -1076,18 +1267,102 @@ def parse_scalar(val):
         return float(v)
     return v
 
-lines = []
+def to_json_safe(val):
+    if isinstance(val, dict):
+        return {str(k): to_json_safe(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [to_json_safe(x) for x in val]
+    if isinstance(val, set):
+        return [to_json_safe(x) for x in sorted(val, key=str)]
+    return val
+
+# Keep raw text for every line so block scalars preserve '#' and blank lines verbatim.
+entries = []
+in_block_scalar = False
+block_parent_indent = -1
 for raw in raw_lines:
+    stripped_raw = raw.lstrip(' ')
+    raw_indent = len(raw) - len(stripped_raw)
+    if in_block_scalar:
+        if stripped_raw == '' or raw_indent > block_parent_indent:
+            entries.append((raw_indent, raw, True))
+            continue
+        in_block_scalar = False
+        block_parent_indent = -1
+
     cleaned = strip_comment(raw)
     if not cleaned.strip() or cleaned.strip() in ('---', '...'):
         continue
     indent = len(cleaned) - len(cleaned.lstrip(' '))
-    lines.append((indent, cleaned.strip()))
+    content = cleaned.strip()
+    entries.append((indent, content, False))
+
+    kv = split_kv(content)
+    if kv is not None and parse_block_header(kv[1]) is not None:
+        in_block_scalar = True
+        block_parent_indent = indent
+    elif content.startswith('- ') and parse_block_header(content[2:].strip()) is not None:
+        in_block_scalar = True
+        block_parent_indent = indent
+
+def consume_block_scalar(idx, parent_indent, header):
+    style, chomp, indent_hint = header
+    raw_collected = []
+    while idx < len(entries) and entries[idx][2]:
+        raw_collected.append(entries[idx][1])
+        idx += 1
+
+    # Determine base indentation for the scalar body
+    block_indent = None
+    if indent_hint is not None:
+        block_indent = parent_indent + indent_hint
+    else:
+        for line in raw_collected:
+            if line.strip() != '':
+                block_indent = len(line) - len(line.lstrip(' '))
+                break
+    if block_indent is None:
+        return '', idx
+
+    trimmed_lines = []
+    for line in raw_collected:
+        if len(line) >= block_indent:
+            trimmed_lines.append(line[block_indent:])
+        else:
+            trimmed_lines.append('')
+
+    if style == '|':
+        text = '\n'.join(trimmed_lines)
+    else:
+        # Folded scalar: join adjacent non-empty lines with a space, keep blank line breaks.
+        paragraphs = []
+        buf = []
+        for l in trimmed_lines:
+            if l == '':
+                if buf:
+                    paragraphs.append(' '.join(buf))
+                    buf = []
+                paragraphs.append('')
+            else:
+                buf.append(l)
+        if buf:
+            paragraphs.append(' '.join(buf))
+        text = '\n'.join(paragraphs)
+
+    if chomp == '-':
+        text = text.rstrip('\n')
+    elif chomp == '+':
+        text = text + '\n' if trimmed_lines else ''
+    else:
+        text = text.rstrip('\n')
+        if text:
+            text += '\n'
+    return text, idx
 
 def parse_block(idx, min_indent):
-    if idx >= len(lines):
+    if idx >= len(entries):
         return None, idx
-    indent, content = lines[idx]
+    indent, content, _ = entries[idx]
     if indent < min_indent:
         return None, idx
     if content.startswith('- ') or content == '-':
@@ -1098,39 +1373,39 @@ def parse_block(idx, min_indent):
 
 def parse_list(idx, list_indent):
     arr = []
-    while idx < len(lines):
-        indent, content = lines[idx]
-        if indent < list_indent:
+    while idx < len(entries):
+        indent, content, is_raw = entries[idx]
+        if is_raw or indent < list_indent:
             break
         if indent != list_indent or not (content.startswith('- ') or content == '-'):
             break
         rest = content[2:].strip() if content.startswith('- ') else ''
         idx += 1
+        header = parse_block_header(rest)
         if rest == '':
-            if idx < len(lines) and lines[idx][0] > list_indent:
-                val, idx = parse_block(idx, lines[idx][0])
+            if idx < len(entries) and not entries[idx][2] and entries[idx][0] > list_indent:
+                val, idx = parse_block(idx, entries[idx][0])
                 arr.append(val)
             else:
                 arr.append(None)
-        elif rest in ('|', '>'):
-            block_lines = []
-            block_indent = lines[idx][0] if idx < len(lines) and lines[idx][0] > list_indent else None
-            while idx < len(lines) and block_indent is not None and lines[idx][0] >= block_indent:
-                block_lines.append(lines[idx][1])
-                idx += 1
-            arr.append('\n'.join(block_lines) if rest == '|' else ' '.join(block_lines))
+        elif header is not None:
+            val, idx = consume_block_scalar(idx, list_indent, header)
+            arr.append(val)
         else:
             kv = split_kv(rest)
             if kv is not None:
                 k, v = kv
                 item_dict = {}
                 key = str(parse_scalar(k))
-                if v == '' and idx < len(lines) and lines[idx][0] > list_indent:
-                    item_dict[key], idx = parse_block(idx, lines[idx][0])
+                v_header = parse_block_header(v)
+                if v == '' and idx < len(entries) and not entries[idx][2] and entries[idx][0] > list_indent:
+                    item_dict[key], idx = parse_block(idx, entries[idx][0])
+                elif v_header is not None:
+                    item_dict[key], idx = consume_block_scalar(idx, list_indent, v_header)
                 else:
                     item_dict[key] = parse_scalar(v)
-                if idx < len(lines) and lines[idx][0] > list_indent:
-                    extra, idx = parse_dict(idx, lines[idx][0])
+                if idx < len(entries) and not entries[idx][2] and entries[idx][0] > list_indent:
+                    extra, idx = parse_dict(idx, entries[idx][0])
                     if isinstance(extra, dict):
                         item_dict.update(extra)
                 arr.append(item_dict)
@@ -1140,9 +1415,9 @@ def parse_list(idx, list_indent):
 
 def parse_dict(idx, dict_indent):
     obj = {}
-    while idx < len(lines):
-        indent, content = lines[idx]
-        if indent < dict_indent or indent != dict_indent:
+    while idx < len(entries):
+        indent, content, is_raw = entries[idx]
+        if is_raw or indent < dict_indent or indent != dict_indent:
             break
         kv = split_kv(content)
         if kv is None:
@@ -1150,26 +1425,23 @@ def parse_dict(idx, dict_indent):
         k, v = kv
         key = str(parse_scalar(k))
         idx += 1
+        header = parse_block_header(v)
         if v == '':
-            if idx < len(lines) and lines[idx][0] > dict_indent:
-                val, idx = parse_block(idx, lines[idx][0])
+            if idx < len(entries) and not entries[idx][2] and entries[idx][0] > dict_indent:
+                val, idx = parse_block(idx, entries[idx][0])
                 obj[key] = val
             else:
                 obj[key] = None
-        elif v in ('|', '>'):
-            block_lines = []
-            block_indent = lines[idx][0] if idx < len(lines) and lines[idx][0] > dict_indent else None
-            while idx < len(lines) and block_indent is not None and lines[idx][0] >= block_indent:
-                block_lines.append(lines[idx][1])
-                idx += 1
-            obj[key] = '\n'.join(block_lines) if v == '|' else ' '.join(block_lines)
+        elif header is not None:
+            val, idx = consume_block_scalar(idx, dict_indent, header)
+            obj[key] = val
         else:
             obj[key] = parse_scalar(v)
     return obj, idx
 
-result, _ = parse_block(0, 0) if lines else ({}, 0)
+result, _ = parse_block(0, 0) if entries else ({}, 0)
 with open(dst, 'w', encoding='utf-8') as f:
-    json.dump(result, f, indent=2, ensure_ascii=False)
+    json.dump(to_json_safe(result), f, indent=2, ensure_ascii=False)
     f.write('\n')
 """#
 
@@ -1189,7 +1461,10 @@ def col_letter(idx):
         s = chr(65 + rem) + s
     return s
 
-num_re = re.compile(r'^-?\d+(\.\d+)?$')
+# Preserve leading-zero strings like "00123" as inlineStr instead of numbers.
+num_re = re.compile(r'^-?(?:0|[1-9]\d*)(?:\.\d+)?$')
+illegal_xml_re = re.compile(r'[\x00-\x08\x0B\x0C\x0E-\x1F]')
+
 sheet_rows = []
 for r_idx, row in enumerate(rows, start=1):
     cells = []
@@ -1198,7 +1473,8 @@ for r_idx, row in enumerate(rows, start=1):
         if val != '' and num_re.match(val):
             cells.append(f'<c r="{ref}"><v>{val}</v></c>')
         else:
-            safe = escape(val)
+            cleaned = illegal_xml_re.sub('', val)
+            safe = escape(cleaned)
             cells.append(f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{safe}</t></is></c>')
     sheet_rows.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
 
@@ -1268,6 +1544,7 @@ import csv, sys, zipfile, re
 import xml.etree.ElementTree as ET
 
 src, dst = sys.argv[1], sys.argv[2]
+MAX_ENTRY_BYTES = 128 * 1024 * 1024
 
 def col_index(ref):
     m = re.match(r'([A-Za-z]+)', ref or '')
@@ -1281,21 +1558,64 @@ def col_index(ref):
 def local(tag):
     return tag.split('}', 1)[1] if '}' in tag else tag
 
+def read_zip_capped(zf, name):
+    info = zf.getinfo(name)
+    if info.file_size > MAX_ENTRY_BYTES:
+        raise RuntimeError(f'XLSX entry {name} exceeds maximum allowed size.')
+    with zf.open(info, 'r') as entry:
+        data = entry.read(MAX_ENTRY_BYTES + 1)
+    if len(data) > MAX_ENTRY_BYTES:
+        raise RuntimeError(f'XLSX entry {name} exceeds maximum allowed size.')
+    return data
+
+def sheet_sort_key(path):
+    m = re.search(r'sheet(\d+)\.xml$', path)
+    return (0, int(m.group(1)), path) if m else (1, 0, path)
+
+def resolve_first_sheet(zf, names):
+    if 'xl/workbook.xml' in names and 'xl/_rels/workbook.xml.rels' in names:
+        try:
+            rels_root = ET.fromstring(read_zip_capped(zf, 'xl/_rels/workbook.xml.rels'))
+            rid_to_target = {}
+            for rel in rels_root:
+                if local(rel.tag) == 'Relationship':
+                    rid = rel.attrib.get('Id', '')
+                    target = rel.attrib.get('Target', '').lstrip('/')
+                    if rid and target:
+                        if not target.startswith('xl/'):
+                            target = 'xl/' + target
+                        rid_to_target[rid] = target
+            wb_root = ET.fromstring(read_zip_capped(zf, 'xl/workbook.xml'))
+            for el in wb_root.iter():
+                if local(el.tag) == 'sheet':
+                    for attr_k, attr_v in el.attrib.items():
+                        if local(attr_k) == 'id' and attr_v in rid_to_target:
+                            candidate = rid_to_target[attr_v]
+                            if candidate in names:
+                                return candidate
+        except Exception:
+            pass
+    sheet_candidates = sorted(
+        (n for n in names if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')),
+        key=sheet_sort_key
+    )
+    return sheet_candidates[0] if sheet_candidates else None
+
 with zipfile.ZipFile(src, 'r') as zf:
-    names = zf.namelist()
+    names = set(zf.namelist())
     shared = []
     if 'xl/sharedStrings.xml' in names:
-        ss_root = ET.fromstring(zf.read('xl/sharedStrings.xml'))
+        ss_root = ET.fromstring(read_zip_capped(zf, 'xl/sharedStrings.xml'))
         for si in ss_root:
             if local(si.tag) == 'si':
                 texts = [el.text or '' for el in si.iter() if local(el.tag) == 't']
                 shared.append(''.join(texts))
 
-    sheet_candidates = sorted(n for n in names if n.startswith('xl/worksheets/sheet') and n.endswith('.xml'))
-    if not sheet_candidates:
+    first_sheet = resolve_first_sheet(zf, names)
+    if not first_sheet:
         raise RuntimeError('No worksheet found inside XLSX archive.')
 
-    ws_root = ET.fromstring(zf.read(sheet_candidates[0]))
+    ws_root = ET.fromstring(read_zip_capped(zf, first_sheet))
     rows_out = []
     for row in ws_root.iter():
         if local(row.tag) != 'row':

@@ -3,17 +3,24 @@ import CoreGraphics
 import CoreImage
 import Foundation
 import ImageIO
-import PDFKit
 import UniformTypeIdentifiers
 
 public enum ImageConverterService {
+    private static let ciContext = CIContext(options: nil)
+    private static let magickLimits: [String] = [
+        "-limit", "memory", "512MiB",
+        "-limit", "map", "1GiB",
+        "-limit", "time", "60"
+    ]
+
     public static func convert(
         inputURL: URL,
         outputURL: URL,
         sourceFormat: FileFormat?,
         targetFormat: FileFormat,
         preset: QualityPreset,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
 
@@ -28,18 +35,29 @@ public enum ImageConverterService {
             attributes: nil
         )
 
+        var succeeded = false
+        defer {
+            if !succeeded && outputURL.standardizedFileURL.path != inputURL.standardizedFileURL.path {
+                try? fm.removeItem(at: outputURL)
+            }
+        }
+
         let source = sourceFormat ?? FormatRegistry.detectFormat(for: inputURL)
-        let isSVGSource = (source?.id == "svg") || inputURL.pathExtension.lowercased() == "svg" || inputURL.pathExtension.lowercased() == "svgz"
+        let ext = inputURL.pathExtension.lowercased()
+        let isSVGSource = (source?.id == "svg") || ext == "svg" || ext == "svgz"
+        let isHEICSource = (source?.id == "heic") || ext == "heic" || ext == "heif"
         let compression = compressionFactor(for: preset)
 
-        // Special output: Image -> PDF
+        // Special output: Image -> PDF (thread-safe CGPDFContext)
         if targetFormat.id == "pdf" {
-            let image = try await loadImage(
+            let cgImage = try await loadCGImage(
                 from: inputURL,
                 isSVG: isSVGSource,
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
-            try writePDF(image: image, to: outputURL)
+            try writePDF(cgImage: cgImage, to: outputURL)
+            succeeded = true
             return
         }
 
@@ -48,9 +66,11 @@ public enum ImageConverterService {
             let cgImage = try await loadCGImage(
                 from: inputURL,
                 isSVG: isSVGSource,
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
             try writeICO(cgImage: cgImage, to: outputURL)
+            succeeded = true
             return
         }
 
@@ -65,27 +85,33 @@ public enum ImageConverterService {
                 let cgImage = try await loadCGImage(
                     from: inputURL,
                     isSVG: isSVGSource,
-                    customBinaryPaths: customBinaryPaths
+                    customBinaryPaths: customBinaryPaths,
+                    registerProcess: registerProcess
                 )
                 if writeWithImageIO(
                     cgImage: cgImage,
                     to: outputURL,
                     typeIdentifier: nativeUTI,
                     quality: compression,
-                    flattenAlpha: false
+                    flattenAlpha: targetFormat.id == "avif"
                 ) {
+                    succeeded = true
                     return
                 }
+                try? fm.removeItem(at: outputURL)
             }
 
             try await convertWebPOrAVIFWithCLI(
                 inputURL: inputURL,
                 outputURL: outputURL,
                 isSVGSource: isSVGSource,
+                isHEICSource: isHEICSource,
                 targetFormat: targetFormat,
                 preset: preset,
-                customBinaryPaths: customBinaryPaths
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
             )
+            succeeded = true
             return
         }
 
@@ -100,7 +126,8 @@ public enum ImageConverterService {
         let cgImage = try await loadCGImage(
             from: inputURL,
             isSVG: isSVGSource,
-            customBinaryPaths: customBinaryPaths
+            customBinaryPaths: customBinaryPaths,
+            registerProcess: registerProcess
         )
         let flattenAlpha = (targetFormat.id == "jpg" || targetFormat.id == "bmp")
 
@@ -111,8 +138,10 @@ public enum ImageConverterService {
             quality: compression,
             flattenAlpha: flattenAlpha
         ) {
+            succeeded = true
             return
         }
+        try? fm.removeItem(at: outputURL)
 
         // Fallback via NSBitmapImageRep
         if writeWithBitmapRep(
@@ -122,17 +151,26 @@ public enum ImageConverterService {
             quality: compression,
             flattenAlpha: flattenAlpha
         ) {
+            succeeded = true
             return
         }
+        try? fm.removeItem(at: outputURL)
 
-        // Final fallback via sips / magick if available
+        // Final fallback via magick if available
         if let magickPath = BinaryLocator.locate("magick", customPaths: customBinaryPaths) {
             let qualityArg = String(Int((compression * 100).rounded()))
+            var args = magickLimits + [inputURL.path, "-auto-orient"]
+            if flattenAlpha {
+                args.append(contentsOf: ["-background", "white", "-alpha", "remove", "-alpha", "off"])
+            }
+            args.append(contentsOf: ["-quality", qualityArg, outputURL.path])
             let result = try await ConverterProcessRunner.run(
                 executablePath: magickPath,
-                arguments: [inputURL.path, "-quality", qualityArg, outputURL.path]
+                arguments: args,
+                registerProcess: registerProcess
             )
             if result.exitCode == 0 {
+                succeeded = true
                 return
             }
         }
@@ -142,50 +180,48 @@ public enum ImageConverterService {
         )
     }
 
-    // MARK: - Loading & SVG Rasterization
-
-    private static func loadImage(
-        from inputURL: URL,
-        isSVG: Bool,
-        customBinaryPaths: [String: String]
-    ) async throws -> NSImage {
-        let cgImage = try await loadCGImage(
-            from: inputURL,
-            isSVG: isSVG,
-            customBinaryPaths: customBinaryPaths
-        )
-        return NSImage(
-            cgImage: cgImage,
-            size: NSSize(width: cgImage.width, height: cgImage.height)
-        )
-    }
+    // MARK: - Loading, EXIF Orientation & SVG Rasterization
 
     private static func loadCGImage(
         from inputURL: URL,
         isSVG: Bool,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)?
     ) async throws -> CGImage {
         if isSVG {
-            return try await rasterizeSVG(inputURL: inputURL, customBinaryPaths: customBinaryPaths)
+            return try await rasterizeSVG(
+                inputURL: inputURL,
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
+            )
         }
 
-        if let source = CGImageSourceCreateWithURL(inputURL as CFURL, nil),
-           let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            return cgImage
-        }
-
-        if let nsImage = NSImage(contentsOf: inputURL) {
-            if let cgImage = renderNSImageToCGImage(nsImage) {
-                return cgImage
+        let imageIODecoded: CGImage? = autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(inputURL as CFURL, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                return nil
             }
+            let orientation = exifOrientation(from: source)
+            return applyEXIFOrientation(cgImage, orientation: orientation)
+        }
+        if let imageIODecoded = imageIODecoded {
+            return imageIODecoded
         }
 
-        // Try CoreImage for formats like some HEIC/RAW variants
-        if let ciImage = CIImage(contentsOf: inputURL) {
-            let context = CIContext(options: nil)
-            if let cgImage = context.createCGImage(ciImage, from: ciImage.extent) {
-                return cgImage
+        // Try CoreImage for formats like some HEIC/RAW variants (applies orientation property).
+        let coreImageDecoded: CGImage? = autoreleasepool {
+            guard let ciImage = CIImage(contentsOf: inputURL, options: [.applyOrientationProperty: true]) else {
+                return nil
             }
+            return ciContext.createCGImage(ciImage, from: ciImage.extent)
+        }
+        if let coreImageDecoded = coreImageDecoded {
+            return coreImageDecoded
+        }
+
+        // Main-actor NSImage fallback
+        if let nsDecoded = await loadCGImageViaNSImage(from: inputURL) {
+            return nsDecoded
         }
 
         // Fallback via magick -> temp PNG
@@ -194,14 +230,24 @@ public enum ImageConverterService {
                 .appendingPathComponent("TibaTibaNotch-Img-\(UUID().uuidString).png")
             defer { try? FileManager.default.removeItem(at: tempPNG) }
 
+            let args = magickLimits + [inputURL.path, "-auto-orient", tempPNG.path]
             let result = try await ConverterProcessRunner.run(
                 executablePath: magickPath,
-                arguments: [inputURL.path, tempPNG.path]
+                arguments: args,
+                registerProcess: registerProcess
             )
-            if result.exitCode == 0,
-               let source = CGImageSourceCreateWithURL(tempPNG as CFURL, nil),
-               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-                return cgImage
+            if result.exitCode == 0 {
+                let decoded: CGImage? = autoreleasepool {
+                    guard let source = CGImageSourceCreateWithURL(tempPNG as CFURL, nil),
+                          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                        return nil
+                    }
+                    let orientation = exifOrientation(from: source)
+                    return applyEXIFOrientation(cgImage, orientation: orientation)
+                }
+                if let decoded = decoded {
+                    return decoded
+                }
             }
         }
 
@@ -210,10 +256,76 @@ public enum ImageConverterService {
 
     private static func rasterizeSVG(
         inputURL: URL,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)?
     ) async throws -> CGImage {
-        // 1. Native AppKit / CoreGraphics rasterization
-        if let nsImage = NSImage(contentsOf: inputURL) {
+        // 1. Native AppKit / CoreGraphics rasterization on @MainActor
+        if let cgImage = await rasterizeSVGViaNSImage(inputURL: inputURL) {
+            return cgImage
+        }
+
+        // 2. Fallback to magick
+        let tempPNG = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TibaTibaNotch-SVG-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tempPNG) }
+
+        if let magickPath = BinaryLocator.locate("magick", customPaths: customBinaryPaths) {
+            let args = magickLimits + ["-background", "none", inputURL.path, "-auto-orient", tempPNG.path]
+            let result = try await ConverterProcessRunner.run(
+                executablePath: magickPath,
+                arguments: args,
+                registerProcess: registerProcess
+            )
+            if result.exitCode == 0 {
+                let decoded: CGImage? = autoreleasepool {
+                    guard let source = CGImageSourceCreateWithURL(tempPNG as CFURL, nil) else {
+                        return nil
+                    }
+                    return CGImageSourceCreateImageAtIndex(source, 0, nil)
+                }
+                if let decoded = decoded {
+                    return decoded
+                }
+            }
+        }
+
+        // 3. Fallback to sips
+        if let sipsPath = BinaryLocator.locate("sips", customPaths: customBinaryPaths) {
+            let result = try await ConverterProcessRunner.run(
+                executablePath: sipsPath,
+                arguments: ["-s", "format", "png", inputURL.path, "--out", tempPNG.path],
+                registerProcess: registerProcess
+            )
+            if result.exitCode == 0 {
+                let decoded: CGImage? = autoreleasepool {
+                    guard let source = CGImageSourceCreateWithURL(tempPNG as CFURL, nil) else {
+                        return nil
+                    }
+                    return CGImageSourceCreateImageAtIndex(source, 0, nil)
+                }
+                if let decoded = decoded {
+                    return decoded
+                }
+            }
+        }
+
+        throw ConverterError.invalidInput(
+            "Unable to rasterize SVG \(inputURL.lastPathComponent). Install ImageMagick (brew install imagemagick) for complex SVGs."
+        )
+    }
+
+    @MainActor
+    private static func loadCGImageViaNSImage(from inputURL: URL) -> CGImage? {
+        autoreleasepool {
+            guard let nsImage = NSImage(contentsOf: inputURL) else { return nil }
+            return renderNSImageToCGImage(nsImage)
+        }
+    }
+
+    @MainActor
+    private static func rasterizeSVGViaNSImage(inputURL: URL) -> CGImage? {
+        autoreleasepool {
+            guard let nsImage = NSImage(contentsOf: inputURL) else { return nil }
             let baseSize = nsImage.size
             let targetSize: NSSize
             if baseSize.width <= 0 || baseSize.height <= 0 {
@@ -224,47 +336,11 @@ public enum ImageConverterService {
             } else {
                 targetSize = NSSize(width: baseSize.width.rounded(), height: baseSize.height.rounded())
             }
-
-            if let cgImage = renderNSImageToCGImage(nsImage, targetSize: targetSize) {
-                return cgImage
-            }
+            return renderNSImageToCGImage(nsImage, targetSize: targetSize)
         }
-
-        // 2. Fallback to magick
-        let tempPNG = FileManager.default.temporaryDirectory
-            .appendingPathComponent("TibaTibaNotch-SVG-\(UUID().uuidString).png")
-        defer { try? FileManager.default.removeItem(at: tempPNG) }
-
-        if let magickPath = BinaryLocator.locate("magick", customPaths: customBinaryPaths) {
-            let result = try await ConverterProcessRunner.run(
-                executablePath: magickPath,
-                arguments: ["-background", "none", inputURL.path, tempPNG.path]
-            )
-            if result.exitCode == 0,
-               let source = CGImageSourceCreateWithURL(tempPNG as CFURL, nil),
-               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-                return cgImage
-            }
-        }
-
-        // 3. Fallback to sips
-        if let sipsPath = BinaryLocator.locate("sips", customPaths: customBinaryPaths) {
-            let result = try await ConverterProcessRunner.run(
-                executablePath: sipsPath,
-                arguments: ["-s", "format", "png", inputURL.path, "--out", tempPNG.path]
-            )
-            if result.exitCode == 0,
-               let source = CGImageSourceCreateWithURL(tempPNG as CFURL, nil),
-               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-                return cgImage
-            }
-        }
-
-        throw ConverterError.invalidInput(
-            "Unable to rasterize SVG \(inputURL.lastPathComponent). Install ImageMagick (brew install imagemagick) for complex SVGs."
-        )
     }
 
+    @MainActor
     private static func renderNSImageToCGImage(_ image: NSImage, targetSize: NSSize? = nil) -> CGImage? {
         let size = targetSize ?? image.size
         let width = max(1, Int(size.width.rounded()))
@@ -300,6 +376,44 @@ public enum ImageConverterService {
         return context.makeImage()
     }
 
+    private static func sourceEXIFOrientation(at url: URL) -> Int32 {
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                return 1
+            }
+            return exifOrientation(from: source)
+        }
+    }
+
+    private static func exifOrientation(from source: CGImageSource) -> Int32 {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let raw = properties[kCGImagePropertyOrientation] as? NSNumber else {
+            return 1
+        }
+        return raw.int32Value
+    }
+
+    private static func applyEXIFOrientation(_ cgImage: CGImage, orientation: Int32) -> CGImage {
+        guard orientation > 1 && orientation <= 8 else {
+            return cgImage
+        }
+        return autoreleasepool {
+            let ciImage = CIImage(cgImage: cgImage).oriented(forExifOrientation: orientation)
+            return ciContext.createCGImage(ciImage, from: ciImage.extent) ?? cgImage
+        }
+    }
+
+    private static func sourceHasAlpha(at url: URL) -> Bool {
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let hasAlpha = properties[kCGImagePropertyHasAlpha] as? Bool else {
+                return false
+            }
+            return hasAlpha
+        }
+    }
+
     // MARK: - Native Writers
 
     private static func writeWithImageIO(
@@ -309,29 +423,35 @@ public enum ImageConverterService {
         quality: Double,
         flattenAlpha: Bool
     ) -> Bool {
-        let finalImage = flattenAlpha ? flattenOntoWhite(cgImage) : cgImage
+        autoreleasepool {
+            let finalImage = flattenAlpha ? flattenOntoWhite(cgImage) : cgImage
 
-        guard let destination = CGImageDestinationCreateWithURL(
-            outputURL as CFURL,
-            typeIdentifier as CFString,
-            1,
-            nil
-        ) else {
-            return false
+            guard let destination = CGImageDestinationCreateWithURL(
+                outputURL as CFURL,
+                typeIdentifier as CFString,
+                1,
+                nil
+            ) else {
+                return false
+            }
+
+            var properties: [CFString: Any] = [:]
+            if typeIdentifier == UTType.jpeg.identifier
+                || typeIdentifier == UTType.heic.identifier
+                || typeIdentifier == "org.webmproject.webp"
+                || typeIdentifier == "public.webp"
+                || typeIdentifier == "public.avif"
+                || typeIdentifier == "org.aomedia.avif" {
+                properties[kCGImageDestinationLossyCompressionQuality] = quality
+            }
+
+            CGImageDestinationAddImage(destination, finalImage, properties as CFDictionary)
+            let ok = CGImageDestinationFinalize(destination)
+            if !ok {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+            return ok
         }
-
-        var properties: [CFString: Any] = [:]
-        if typeIdentifier == UTType.jpeg.identifier
-            || typeIdentifier == UTType.heic.identifier
-            || typeIdentifier == "org.webmproject.webp"
-            || typeIdentifier == "public.webp"
-            || typeIdentifier == "public.avif"
-            || typeIdentifier == "org.aomedia.avif" {
-            properties[kCGImageDestinationLossyCompressionQuality] = quality
-        }
-
-        CGImageDestinationAddImage(destination, finalImage, properties as CFDictionary)
-        return CGImageDestinationFinalize(destination)
     }
 
     private static func writeWithBitmapRep(
@@ -341,118 +461,128 @@ public enum ImageConverterService {
         quality: Double,
         flattenAlpha: Bool
     ) -> Bool {
-        let finalImage = flattenAlpha ? flattenOntoWhite(cgImage) : cgImage
-        let rep = NSBitmapImageRep(cgImage: finalImage)
+        autoreleasepool {
+            let finalImage = flattenAlpha ? flattenOntoWhite(cgImage) : cgImage
+            let rep = NSBitmapImageRep(cgImage: finalImage)
 
-        let fileType: NSBitmapImageRep.FileType
-        var properties: [NSBitmapImageRep.PropertyKey: Any] = [:]
-        switch targetID {
-        case "png":
-            fileType = .png
-        case "jpg":
-            fileType = .jpeg
-            properties[.compressionFactor] = quality
-        case "tiff":
-            fileType = .tiff
-            properties[.compressionMethod] = NSBitmapImageRep.TIFFCompression.lzw
-        case "bmp":
-            fileType = .bmp
-        default:
-            return false
-        }
+            let fileType: NSBitmapImageRep.FileType
+            var properties: [NSBitmapImageRep.PropertyKey: Any] = [:]
+            switch targetID {
+            case "png":
+                fileType = .png
+            case "jpg":
+                fileType = .jpeg
+                properties[.compressionFactor] = quality
+            case "tiff":
+                fileType = .tiff
+                properties[.compressionMethod] = NSBitmapImageRep.TIFFCompression.lzw
+            case "bmp":
+                fileType = .bmp
+            default:
+                return false
+            }
 
-        guard let data = rep.representation(using: fileType, properties: properties) else {
-            return false
-        }
+            guard let data = rep.representation(using: fileType, properties: properties) else {
+                return false
+            }
 
-        do {
-            try data.write(to: outputURL, options: .atomic)
-            return true
-        } catch {
-            return false
+            do {
+                try data.write(to: outputURL, options: .atomic)
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
-    private static func writePDF(image: NSImage, to outputURL: URL) throws {
-        let document = PDFDocument()
-        guard let page = PDFPage(image: image) else {
-            throw ConverterError.outputWriteFailed("Could not create PDF page from image.")
-        }
-        document.insert(page, at: 0)
-        guard document.write(to: outputURL) else {
-            throw ConverterError.outputWriteFailed("Could not write PDF to \(outputURL.lastPathComponent).")
+    private static func writePDF(cgImage: CGImage, to outputURL: URL) throws {
+        try autoreleasepool {
+            let width = CGFloat(max(1, cgImage.width))
+            let height = CGFloat(max(1, cgImage.height))
+            var mediaBox = CGRect(x: 0, y: 0, width: width, height: height)
+
+            guard let context = CGContext(outputURL as CFURL, mediaBox: &mediaBox, nil) else {
+                throw ConverterError.outputWriteFailed("Could not initialize PDF context for \(outputURL.lastPathComponent).")
+            }
+
+            context.beginPDFPage(nil)
+            context.draw(cgImage, in: mediaBox)
+            context.endPDFPage()
+            context.closePDF()
         }
     }
 
     private static func writeICO(cgImage: CGImage, to outputURL: URL) throws {
-        let maxDimension = 256
-        let srcW = max(1, cgImage.width)
-        let srcH = max(1, cgImage.height)
+        try autoreleasepool {
+            let maxDimension = 256
+            let srcW = max(1, cgImage.width)
+            let srcH = max(1, cgImage.height)
 
-        let scale = min(1.0, Double(maxDimension) / Double(max(srcW, srcH)))
-        let targetW = max(1, min(maxDimension, Int((Double(srcW) * scale).rounded())))
-        let targetH = max(1, min(maxDimension, Int((Double(srcH) * scale).rounded())))
+            let scale = min(1.0, Double(maxDimension) / Double(max(srcW, srcH)))
+            let targetW = max(1, min(maxDimension, Int((Double(srcW) * scale).rounded())))
+            let targetH = max(1, min(maxDimension, Int((Double(srcH) * scale).rounded())))
 
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                data: nil,
-                width: targetW,
-                height: targetH,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            throw ConverterError.outputWriteFailed("Could not create ICO drawing context.")
-        }
+            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(
+                    data: nil,
+                    width: targetW,
+                    height: targetH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                throw ConverterError.outputWriteFailed("Could not create ICO drawing context.")
+            }
 
-        context.interpolationQuality = .high
-        context.clear(CGRect(x: 0, y: 0, width: targetW, height: targetH))
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            context.interpolationQuality = .high
+            context.clear(CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
 
-        guard let resized = context.makeImage() else {
-            throw ConverterError.outputWriteFailed("Could not resize image for ICO.")
-        }
+            guard let resized = context.makeImage() else {
+                throw ConverterError.outputWriteFailed("Could not resize image for ICO.")
+            }
 
-        let pngData = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-            pngData,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else {
-            throw ConverterError.outputWriteFailed("Could not initialize PNG encoder for ICO.")
-        }
-        CGImageDestinationAddImage(dest, resized, nil)
-        guard CGImageDestinationFinalize(dest) else {
-            throw ConverterError.outputWriteFailed("Could not encode PNG frame for ICO.")
-        }
+            let pngData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                pngData,
+                UTType.png.identifier as CFString,
+                1,
+                nil
+            ) else {
+                throw ConverterError.outputWriteFailed("Could not initialize PNG encoder for ICO.")
+            }
+            CGImageDestinationAddImage(dest, resized, nil)
+            guard CGImageDestinationFinalize(dest) else {
+                throw ConverterError.outputWriteFailed("Could not encode PNG frame for ICO.")
+            }
 
-        let imageBytes = pngData as Data
-        var icoData = Data()
+            let imageBytes = pngData as Data
+            var icoData = Data()
 
-        // ICONDIR (6 bytes)
-        appendUInt16LE(0, to: &icoData) // Reserved
-        appendUInt16LE(1, to: &icoData) // Type: 1 = ICO
-        appendUInt16LE(1, to: &icoData) // Image count: 1
+            // ICONDIR (6 bytes)
+            appendUInt16LE(0, to: &icoData) // Reserved
+            appendUInt16LE(1, to: &icoData) // Type: 1 = ICO
+            appendUInt16LE(1, to: &icoData) // Image count: 1
 
-        // ICONDIRENTRY (16 bytes)
-        icoData.append(UInt8(targetW >= 256 ? 0 : targetW)) // Width (0 = 256)
-        icoData.append(UInt8(targetH >= 256 ? 0 : targetH)) // Height (0 = 256)
-        icoData.append(0) // Color palette count
-        icoData.append(0) // Reserved
-        appendUInt16LE(1, to: &icoData) // Color planes
-        appendUInt16LE(32, to: &icoData) // Bits per pixel
-        appendUInt32LE(UInt32(imageBytes.count), to: &icoData) // Image data size
-        appendUInt32LE(22, to: &icoData) // Offset (6 + 16)
+            // ICONDIRENTRY (16 bytes)
+            icoData.append(UInt8(targetW >= 256 ? 0 : targetW)) // Width (0 = 256)
+            icoData.append(UInt8(targetH >= 256 ? 0 : targetH)) // Height (0 = 256)
+            icoData.append(0) // Color palette count
+            icoData.append(0) // Reserved
+            appendUInt16LE(1, to: &icoData) // Color planes
+            appendUInt16LE(32, to: &icoData) // Bits per pixel
+            appendUInt32LE(UInt32(imageBytes.count), to: &icoData) // Image data size
+            appendUInt32LE(22, to: &icoData) // Offset (6 + 16)
 
-        // PNG payload
-        icoData.append(imageBytes)
+            // PNG payload
+            icoData.append(imageBytes)
 
-        do {
-            try icoData.write(to: outputURL, options: .atomic)
-        } catch {
-            throw ConverterError.outputWriteFailed(error.localizedDescription)
+            do {
+                try icoData.write(to: outputURL, options: .atomic)
+            } catch {
+                throw ConverterError.outputWriteFailed(error.localizedDescription)
+            }
         }
     }
 
@@ -462,9 +592,11 @@ public enum ImageConverterService {
         inputURL: URL,
         outputURL: URL,
         isSVGSource: Bool,
+        isHEICSource: Bool,
         targetFormat: FileFormat,
         preset: QualityPreset,
-        customBinaryPaths: [String: String]
+        customBinaryPaths: [String: String],
+        registerProcess: (@Sendable (Process?) -> Void)?
     ) async throws {
         let fm = FileManager.default
         var effectiveInputURL = inputURL
@@ -475,19 +607,28 @@ public enum ImageConverterService {
             }
         }
 
-        // If source is SVG, rasterize to temporary PNG first so ffmpeg can read it.
-        if isSVGSource {
-            let cgImage = try await rasterizeSVG(inputURL: inputURL, customBinaryPaths: customBinaryPaths)
+        let needsEXIFPreRaster = !isSVGSource && sourceEXIFOrientation(at: inputURL) > 1
+        let needsAlphaFlattenForAVIF = (targetFormat.id == "avif") && !isSVGSource && sourceHasAlpha(at: inputURL)
+
+        // Pre-rasterize SVG, HEIC, EXIF-rotated images, or transparent AVIF inputs to a temp PNG
+        // so ffmpeg receives correctly oriented, decoded, and (for yuv420p AVIF) white-flattened pixels.
+        if isSVGSource || isHEICSource || needsEXIFPreRaster || needsAlphaFlattenForAVIF {
+            let cgImage = try await loadCGImage(
+                from: inputURL,
+                isSVG: isSVGSource,
+                customBinaryPaths: customBinaryPaths,
+                registerProcess: registerProcess
+            )
             let temp = fm.temporaryDirectory
-                .appendingPathComponent("TibaTibaNotch-SVGRaster-\(UUID().uuidString).png")
+                .appendingPathComponent("TibaTibaNotch-PreRaster-\(UUID().uuidString).png")
             guard writeWithImageIO(
                 cgImage: cgImage,
                 to: temp,
                 typeIdentifier: UTType.png.identifier,
                 quality: 1.0,
-                flattenAlpha: false
+                flattenAlpha: targetFormat.id == "avif"
             ) else {
-                throw ConverterError.outputWriteFailed("Could not rasterize SVG before encoding.")
+                throw ConverterError.outputWriteFailed("Could not pre-rasterize image before encoding.")
             }
             effectiveInputURL = temp
             tempInputPNG = temp
@@ -497,14 +638,13 @@ public enum ImageConverterService {
 
         // 1. Try ffmpeg if installed and has matching encoder
         if let ffmpegPath = BinaryLocator.locate("ffmpeg", customPaths: customBinaryPaths) {
-            let encResult = try await ConverterProcessRunner.run(
-                executablePath: ffmpegPath,
-                arguments: ["-hide_banner", "-encoders"]
+            let encoders = await BinaryLocator.ffmpegEncoders(
+                ffmpegPath: ffmpegPath,
+                registerProcess: registerProcess
             )
-            let encoderOutput = encResult.stdout + encResult.stderr
 
-            if targetFormat.id == "webp", encoderOutput.contains("libwebp") {
-                var args = ["-y", "-i", effectiveInputURL.path, "-c:v", "libwebp"]
+            if targetFormat.id == "webp", encoders.contains("libwebp") {
+                var args = ["-y", "-protocol_whitelist", "file,pipe", "-i", effectiveInputURL.path, "-c:v", "libwebp"]
                 switch preset {
                 case .lossless:
                     args.append(contentsOf: ["-lossless", "1", "-compression_level", "6"])
@@ -517,17 +657,19 @@ public enum ImageConverterService {
 
                 let result = try await ConverterProcessRunner.run(
                     executablePath: ffmpegPath,
-                    arguments: args
+                    arguments: args,
+                    registerProcess: registerProcess
                 )
                 if result.exitCode == 0 {
                     return
                 }
+                try? fm.removeItem(at: outputURL)
                 errors.append("ffmpeg(libwebp): \(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).suffix(120))")
             } else if targetFormat.id == "avif" {
                 let encoder: String?
-                if encoderOutput.contains("libaom-av1") {
+                if encoders.contains("libaom-av1") {
                     encoder = "libaom-av1"
-                } else if encoderOutput.contains("libsvtav1") {
+                } else if encoders.contains("libsvtav1") {
                     encoder = "libsvtav1"
                 } else {
                     encoder = nil
@@ -543,8 +685,10 @@ public enum ImageConverterService {
 
                     var args = [
                         "-y",
+                        "-protocol_whitelist", "file,pipe",
                         "-i", effectiveInputURL.path,
                         "-frames:v", "1",
+                        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                         "-c:v", encoder,
                         "-crf", crf,
                         "-pix_fmt", "yuv420p"
@@ -558,11 +702,13 @@ public enum ImageConverterService {
 
                     let result = try await ConverterProcessRunner.run(
                         executablePath: ffmpegPath,
-                        arguments: args
+                        arguments: args,
+                        registerProcess: registerProcess
                     )
                     if result.exitCode == 0 {
                         return
                     }
+                    try? fm.removeItem(at: outputURL)
                     errors.append("ffmpeg(\(encoder)): \(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).suffix(120))")
                 } else {
                     errors.append("ffmpeg is missing libaom-av1/libsvtav1 encoder.")
@@ -577,7 +723,10 @@ public enum ImageConverterService {
         // 2. Try ImageMagick (`magick`)
         if let magickPath = BinaryLocator.locate("magick", customPaths: customBinaryPaths) {
             let qualityArg = String(Int((compressionFactor(for: preset) * 100).rounded()))
-            var args = [effectiveInputURL.path]
+            var args = magickLimits + [effectiveInputURL.path, "-auto-orient"]
+            if targetFormat.id == "avif" {
+                args.append(contentsOf: ["-background", "white", "-alpha", "remove", "-alpha", "off"])
+            }
             if targetFormat.id == "webp" && preset == .lossless {
                 args.append(contentsOf: ["-define", "webp:lossless=true"])
             } else {
@@ -587,11 +736,13 @@ public enum ImageConverterService {
 
             let result = try await ConverterProcessRunner.run(
                 executablePath: magickPath,
-                arguments: args
+                arguments: args,
+                registerProcess: registerProcess
             )
             if result.exitCode == 0 {
                 return
             }
+            try? fm.removeItem(at: outputURL)
             errors.append("magick: \(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).suffix(120))")
         }
 
@@ -631,7 +782,20 @@ public enum ImageConverterService {
         }
     }
 
+    private static func hasAlphaChannel(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipLast, .noneSkipFirst:
+            return false
+        default:
+            return true
+        }
+    }
+
     private static func flattenOntoWhite(_ image: CGImage) -> CGImage {
+        guard hasAlphaChannel(image) else {
+            return image
+        }
+
         let width = image.width
         let height = image.height
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
