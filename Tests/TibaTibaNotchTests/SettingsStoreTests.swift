@@ -143,6 +143,29 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(decoded.discordRedirectURI, "http://127.0.0.1")
         XCTAssertEqual(decoded.discordAccessToken, "")
         XCTAssertEqual(decoded.discordRefreshToken, "")
+        XCTAssertTrue(decoded.showIdleMascot)
+    }
+
+    func testShowIdleMascotDefaultPersistenceAndLegacyDecode() async throws {
+        let suite = try XCTUnwrap(suiteName)
+        try await Self.verifyShowIdleMascotPersistence(suiteName: suite)
+    }
+
+    @MainActor
+    private static func verifyShowIdleMascotPersistence(suiteName: String) throws {
+        let userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let store = SettingsStore(userDefaults: userDefaults)
+        XCTAssertTrue(store.settings.showIdleMascot)
+
+        store.settings.showIdleMascot = false
+        store.flush()
+
+        let reloaded = SettingsStore(userDefaults: userDefaults)
+        XCTAssertFalse(reloaded.settings.showIdleMascot)
+
+        let legacyJSON = #"{"hoverDelayMs": 200}"#
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decoded.showIdleMascot)
     }
 
     func testResetToDefaultsAndIsAgentEnabled() async throws {

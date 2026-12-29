@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import SwiftUI
 import XCTest
 @testable import TibaTibaNotch
 
@@ -487,5 +488,140 @@ final class NotchGeometryAndStateTests: XCTestCase {
         XCTAssertNil(UpdateCheckerService.validatedWebURL(from: "http://example.com/release.zip"))
         XCTAssertNil(UpdateCheckerService.validatedWebURL(from: "file:///tmp/release.zip"))
         XCTAssertNil(UpdateCheckerService.validatedWebURL(from: "https://"))
+    }
+
+    // MARK: - NotchMascot
+
+    func testNotchMascotMoodPriority() {
+        // .agentPending beats .dancing and .calm
+        XCTAssertEqual(
+            NotchMascotMood.resolve(
+                pendingAgentCount: 2,
+                isMediaAudioPlaying: true
+            ),
+            .agentPending
+        )
+
+        // .dancing beats .calm
+        XCTAssertEqual(
+            NotchMascotMood.resolve(
+                pendingAgentCount: 0,
+                isMediaAudioPlaying: true
+            ),
+            .dancing
+        )
+
+        // Default is .calm
+        XCTAssertEqual(
+            NotchMascotMood.resolve(
+                pendingAgentCount: 0,
+                isMediaAudioPlaying: false
+            ),
+            .calm
+        )
+    }
+
+    func testNotchMascotClockAndStepRate() {
+        XCTAssertEqual(NotchMascotClock.engineFPS, 60, accuracy: 0.0001)
+        XCTAssertEqual(NotchMascotClock.idleFPS, 30, accuracy: 0.0001)
+        XCTAssertEqual(NotchMascotClock.idleInterval, 0.03, accuracy: 0.0001)
+        XCTAssertEqual(NotchMascotClock.steps(forFPS: 30), 2)
+        XCTAssertEqual(NotchMascotClock.steps(forFPS: 60), 1)
+    }
+
+    @MainActor
+    func testNotchMascotEyeProjectionAndLookDirection() {
+        let anchor = CGPoint(x: 500, y: 950)
+
+        // Cursor below notch in Cocoa Y-up coordinates -> negative y -> negative pitch -> projected eye y shifts downward (> 0)
+        let lookDown = NotchMascotEngine.computeLookTarget(
+            mouseLocation: CGPoint(x: 500, y: 750),
+            anchorPoint: anchor
+        )
+        XCTAssertLessThan(lookDown.y, 0)
+        XCTAssertEqual(lookDown.x, 0, accuracy: 0.0001)
+
+        let neutralEyes = NotchMascotEngine.projectEyes(radius: 10, yaw: 0, pitch: 0)
+        let downEyes = NotchMascotEngine.projectEyes(radius: 10, yaw: 0, pitch: lookDown.y * 0.5)
+        XCTAssertEqual(neutralEyes.count, 2)
+        XCTAssertEqual(downEyes.count, 2)
+        XCTAssertTrue(downEyes[0].visible && downEyes[1].visible)
+        XCTAssertGreaterThan(downEyes[0].y, neutralEyes[0].y)
+        XCTAssertGreaterThan(downEyes[1].y, neutralEyes[1].y)
+
+        // Cursor right of notch -> positive x -> positive yaw -> projected eye x shifts right (> neutral)
+        let lookRight = NotchMascotEngine.computeLookTarget(
+            mouseLocation: CGPoint(x: 800, y: 950),
+            anchorPoint: anchor
+        )
+        XCTAssertGreaterThan(lookRight.x, 0)
+        let rightEyes = NotchMascotEngine.projectEyes(radius: 10, yaw: lookRight.x * 0.62, pitch: 0)
+        XCTAssertGreaterThan(rightEyes[0].x, neutralEyes[0].x)
+        XCTAssertGreaterThan(rightEyes[1].x, neutralEyes[1].x)
+
+        // Advancing engine across moods produces finite, visible eye projections
+        let engine = NotchMascotEngine()
+        engine.setMood(.agentPending)
+        engine.setLookTarget(x: lookRight.x, y: lookDown.y)
+        engine.triggerHoverPerk()
+        for step in 0..<60 {
+            engine.update(dt: 1.0 / 60.0, now: 100.0 + Double(step) / 60.0)
+        }
+        engine.setMood(.dancing, accentHex: "#30D158")
+        for step in 60..<120 {
+            engine.update(dt: 1.0 / 60.0, now: 100.0 + Double(step) / 60.0)
+        }
+
+        XCTAssertTrue(engine.yaw.isFinite)
+        XCTAssertTrue(engine.pitch.isFinite)
+        XCTAssertTrue(engine.sx.isFinite && engine.sx > 0)
+        XCTAssertTrue(engine.sy.isFinite && engine.sy > 0)
+        XCTAssertTrue(engine.oy.isFinite)
+        XCTAssertTrue(engine.open.isFinite && engine.open > 0 && engine.open <= 1)
+        XCTAssertTrue(engine.dancingLevel.isFinite && engine.dancingLevel > 0.9)
+
+        let liveEyes = NotchMascotEngine.projectEyes(radius: 8.4, yaw: engine.yaw, pitch: engine.pitch)
+        XCTAssertEqual(liveEyes.count, 2)
+        for eye in liveEyes {
+            XCTAssertTrue(eye.visible)
+            XCTAssertTrue(eye.x.isFinite)
+            XCTAssertTrue(eye.y.isFinite)
+            XCTAssertTrue(eye.scaleX.isFinite && eye.scaleX >= 0.18)
+            XCTAssertTrue(eye.scaleY.isFinite && eye.scaleY >= 0.18)
+        }
+    }
+
+    @MainActor
+    func testShouldShowMediaThumbnailOverMascot() {
+        typealias Container = NotchContainerView<EmptyView, EmptyView, EmptyView, EmptyView>
+
+        XCTAssertTrue(
+            Container.shouldShowMediaThumbnailOverMascot(
+                isMediaPlaying: true,
+                pendingAgentCount: 0,
+                hasPhysicalNotch: true
+            )
+        )
+        XCTAssertFalse(
+            Container.shouldShowMediaThumbnailOverMascot(
+                isMediaPlaying: false,
+                pendingAgentCount: 0,
+                hasPhysicalNotch: true
+            )
+        )
+        XCTAssertFalse(
+            Container.shouldShowMediaThumbnailOverMascot(
+                isMediaPlaying: true,
+                pendingAgentCount: 1,
+                hasPhysicalNotch: true
+            )
+        )
+        XCTAssertFalse(
+            Container.shouldShowMediaThumbnailOverMascot(
+                isMediaPlaying: true,
+                pendingAgentCount: 0,
+                hasPhysicalNotch: false
+            )
+        )
     }
 }
