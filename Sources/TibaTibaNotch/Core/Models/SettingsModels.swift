@@ -39,6 +39,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     // Discord
     public var discordNotificationLevel: DiscordNotificationLevel
     public var discordIdleSuspendMinutes: Int
+    public var discordWebZoom: Double
+    public var discordRouteVoiceToDesktop: Bool
     public var discordClientId: String
     public var discordClientSecret: String
     public var discordRedirectURI: String
@@ -69,6 +71,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         autoHideMediaWhenPaused: Bool = true,
         discordNotificationLevel: DiscordNotificationLevel = .off,
         discordIdleSuspendMinutes: Int = 10,
+        discordWebZoom: Double = 0.75,
+        discordRouteVoiceToDesktop: Bool = true,
         discordClientId: String = "",
         discordClientSecret: String = "",
         discordRedirectURI: String = "http://127.0.0.1",
@@ -92,6 +96,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.autoHideMediaWhenPaused = autoHideMediaWhenPaused
         self.discordNotificationLevel = discordNotificationLevel
         self.discordIdleSuspendMinutes = discordIdleSuspendMinutes
+        self.discordWebZoom = discordWebZoom
+        self.discordRouteVoiceToDesktop = discordRouteVoiceToDesktop
         self.discordClientId = discordClientId
         self.discordClientSecret = discordClientSecret
         self.discordRedirectURI = discordRedirectURI
@@ -117,6 +123,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case autoHideMediaWhenPaused
         case discordNotificationLevel
         case discordIdleSuspendMinutes
+        case discordWebZoom
+        case discordRouteVoiceToDesktop
         case discordClientId
         case discordClientSecret
         case discordRedirectURI
@@ -145,6 +153,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.autoHideMediaWhenPaused = try container.decodeIfPresent(Bool.self, forKey: .autoHideMediaWhenPaused) ?? defaults.autoHideMediaWhenPaused
         self.discordNotificationLevel = try container.decodeIfPresent(DiscordNotificationLevel.self, forKey: .discordNotificationLevel) ?? defaults.discordNotificationLevel
         self.discordIdleSuspendMinutes = try container.decodeIfPresent(Int.self, forKey: .discordIdleSuspendMinutes) ?? defaults.discordIdleSuspendMinutes
+        self.discordWebZoom = try container.decodeIfPresent(Double.self, forKey: .discordWebZoom) ?? defaults.discordWebZoom
+        self.discordRouteVoiceToDesktop = try container.decodeIfPresent(Bool.self, forKey: .discordRouteVoiceToDesktop) ?? defaults.discordRouteVoiceToDesktop
         self.discordClientId = try container.decodeIfPresent(String.self, forKey: .discordClientId) ?? defaults.discordClientId
         self.discordClientSecret = try container.decodeIfPresent(String.self, forKey: .discordClientSecret) ?? defaults.discordClientSecret
         self.discordRedirectURI = try container.decodeIfPresent(String.self, forKey: .discordRedirectURI) ?? defaults.discordRedirectURI
