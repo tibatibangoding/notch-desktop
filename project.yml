@@ -56,6 +56,7 @@ targets:
       - sdk: ImageIO.framework
       - sdk: CryptoKit.framework
       - sdk: ServiceManagement.framework
+      - sdk: AVFoundation.framework
 
   TibaTibaNotchTests:
     type: bundle.unit-test

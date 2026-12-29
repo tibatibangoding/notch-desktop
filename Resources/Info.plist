@@ -28,6 +28,10 @@
 	<string>Copyright © 2026 Tiba Tiba Ngoding.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Tiba Tiba Notch needs Automation permission to control playback and read now-playing track info from Apple Music, Spotify, and YouTube Music browser tabs.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Tiba Tiba Notch needs microphone access so you can talk in Discord voice channels directly from the notch.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Tiba Tiba Notch needs camera access when you enable video in Discord voice or video calls.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
