@@ -1,0 +1,49 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+
+# Xcode & XcodeGen (generated project)
+TibaTibaNotch.xcodeproj/
+DerivedData/
+build/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
+*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.dmg
+*.xcresult
+
+# Coverage, Logs & Temp
+*.profraw
+*.profdata
+*.log
+*.tmp
+*.bak
+*.orig
+
+# Swift Package Manager
+.build/
+Packages/
+Package.pins
+Package.resolved
+.swiftpm/
+
+# Secrets / Local Env
+.env
+.env.*
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*~
