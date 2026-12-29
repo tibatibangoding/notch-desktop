@@ -62,6 +62,7 @@ public struct SettingsRootView: View {
     @ObservedObject private var queueManager: AgentQueueManager
     @ObservedObject private var hookInstaller: HookInstallerService
     @ObservedObject private var mediaManager: MediaControllerManager
+    @ObservedObject private var discordWebManager: DiscordWebViewManager
     @ObservedObject private var discordManager: DiscordRPCManager
     @ObservedObject private var converterManager: ConverterManager
     @ObservedObject private var updateChecker: UpdateCheckerService
@@ -72,6 +73,7 @@ public struct SettingsRootView: View {
         queueManager: AgentQueueManager,
         hookInstaller: HookInstallerService,
         mediaManager: MediaControllerManager,
+        discordWebManager: DiscordWebViewManager,
         discordManager: DiscordRPCManager,
         converterManager: ConverterManager,
         updateChecker: UpdateCheckerService
@@ -81,6 +83,7 @@ public struct SettingsRootView: View {
         self.queueManager = queueManager
         self.hookInstaller = hookInstaller
         self.mediaManager = mediaManager
+        self.discordWebManager = discordWebManager
         self.discordManager = discordManager
         self.converterManager = converterManager
         self.updateChecker = updateChecker
@@ -209,6 +212,7 @@ public struct SettingsRootView: View {
                 case .discord:
                     DiscordSettingsTab(
                         settingsStore: settingsStore,
+                        discordWebManager: discordWebManager,
                         discordManager: discordManager
                     )
                 case .converter:

@@ -7,6 +7,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private let queueManager: AgentQueueManager
     private let hookInstaller: HookInstallerService
     private let mediaManager: MediaControllerManager
+    private let discordWebManager: DiscordWebViewManager
     private let discordManager: DiscordRPCManager
     private let converterManager: ConverterManager
     private let updateChecker: UpdateCheckerService
@@ -19,6 +20,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         queueManager: AgentQueueManager,
         hookInstaller: HookInstallerService,
         mediaManager: MediaControllerManager,
+        discordWebManager: DiscordWebViewManager,
         discordManager: DiscordRPCManager,
         converterManager: ConverterManager,
         updateChecker: UpdateCheckerService
@@ -27,6 +29,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.queueManager = queueManager
         self.hookInstaller = hookInstaller
         self.mediaManager = mediaManager
+        self.discordWebManager = discordWebManager
         self.discordManager = discordManager
         self.converterManager = converterManager
         self.updateChecker = updateChecker
@@ -92,6 +95,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             queueManager: queueManager,
             hookInstaller: hookInstaller,
             mediaManager: mediaManager,
+            discordWebManager: discordWebManager,
             discordManager: discordManager,
             converterManager: converterManager,
             updateChecker: updateChecker
