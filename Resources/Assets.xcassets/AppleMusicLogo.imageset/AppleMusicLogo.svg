@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="appleMusicGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FB5C74"/>
+      <stop offset="100%" stop-color="#FA233B"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="url(#appleMusicGrad)"/>
+  <g fill="#FFFFFF">
+    <path d="M23.2 22.0 Q23.2 19.8 25.3 19.3 L44.4 14.9 Q46.7 14.4 46.7 16.7 L46.7 22.6 L23.2 28.0 Z"/>
+    <rect x="23.2" y="21.0" width="3.5" height="24.5"/>
+    <rect x="43.2" y="16.5" width="3.5" height="24.0"/>
+    <ellipse cx="20.4" cy="45.6" rx="6.3" ry="4.9" transform="rotate(-18 20.4 45.6)"/>
+    <ellipse cx="40.4" cy="40.6" rx="6.3" ry="4.9" transform="rotate(-18 40.4 40.6)"/>
+  </g>
+</svg>
