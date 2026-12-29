@@ -17,7 +17,7 @@ public enum NotchState: Equatable, Sendable, CaseIterable {
         case .expandedStandard:
             return CGSize(width: 540, height: 240)
         case .expandedDiscord:
-            return CGSize(width: 640, height: 360)
+            return CGSize(width: 1140, height: 600)
         case .dropZone:
             return CGSize(width: 420, height: 150)
         }

@@ -113,10 +113,11 @@ public enum NotchGeometry {
             height = ref.height
         }
 
-        let clampedWidth = min(width, max(metrics.screenFrame.width, width))
+        let clampedWidth = metrics.screenFrame.width > 0 ? min(width, metrics.screenFrame.width) : width
+        let clampedHeight = metrics.screenFrame.height > 0 ? min(height, metrics.screenFrame.height) : height
         let x = round(metrics.screenFrame.midX - clampedWidth / 2.0)
-        let y = metrics.screenFrame.maxY - height
-        return NSRect(x: x, y: y, width: clampedWidth, height: height)
+        let y = metrics.screenFrame.maxY - clampedHeight
+        return NSRect(x: x, y: y, width: clampedWidth, height: clampedHeight)
     }
 
     public static func panelFrame(
