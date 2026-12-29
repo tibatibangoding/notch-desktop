@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Tiba Tiba Notch — YouTube Music Bridge",
+  "version": "1.0.0",
+  "description": "Connects YouTube Music playback metadata and transport controls to Tiba Tiba Notch on macOS.",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://music.youtube.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://music.youtube.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

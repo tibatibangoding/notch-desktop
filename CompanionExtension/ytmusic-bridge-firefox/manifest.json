@@ -1,0 +1,28 @@
+{
+  "manifest_version": 2,
+  "name": "Tiba Tiba Notch — YouTube Music Bridge",
+  "version": "1.0.0",
+  "description": "Connects YouTube Music playback metadata and transport controls from Zen Browser and Firefox to Tiba Tiba Notch on macOS.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ytmusic-bridge@tibatibangoding.dev",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "storage",
+    "https://music.youtube.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": false
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://music.youtube.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
