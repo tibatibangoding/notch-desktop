@@ -18,17 +18,6 @@ public enum MediaSource: String, CaseIterable, Codable, Sendable, Identifiable, 
         }
     }
 
-    public var iconName: String {
-        switch self {
-        case .appleMusic:
-            return "music.note"
-        case .spotify:
-            return "dot.radiowaves.left.and.right"
-        case .youtubeMusic:
-            return "play.circle.fill"
-        }
-    }
-
     public var assetIconName: String {
         switch self {
         case .appleMusic:
@@ -49,6 +38,18 @@ public enum MediaSource: String, CaseIterable, Codable, Sendable, Identifiable, 
         case .youtubeMusic:
             return "#FF0033"
         }
+    }
+
+    public static func normalizedPriority(_ sources: [MediaSource]) -> [MediaSource] {
+        var result: [MediaSource] = []
+        result.reserveCapacity(allCases.count)
+        for source in sources where !result.contains(source) {
+            result.append(source)
+        }
+        for source in allCases where !result.contains(source) {
+            result.append(source)
+        }
+        return result
     }
 }
 
@@ -86,6 +87,27 @@ public struct MediaTrack: Sendable, Equatable {
         self.isPlaying = isPlaying
         self.source = source
         self.updatedAt = updatedAt
+    }
+
+    public func updating(
+        artworkData: Data? = nil,
+        isPlaying: Bool? = nil,
+        position: TimeInterval? = nil,
+        duration: TimeInterval? = nil,
+        updatedAt: Date? = nil
+    ) -> MediaTrack {
+        MediaTrack(
+            title: title,
+            artist: artist,
+            album: album,
+            artworkData: artworkData ?? self.artworkData,
+            artworkURL: artworkURL,
+            duration: duration ?? self.duration,
+            position: position ?? self.position,
+            isPlaying: isPlaying ?? self.isPlaying,
+            source: source,
+            updatedAt: updatedAt ?? self.updatedAt
+        )
     }
 }
 
