@@ -4,11 +4,15 @@ const REQUEST_TIMEOUT_MS = 1500;
 const COMMAND_TIMEOUT_MS = 25000;
 const TAB_HEARTBEAT_TTL_MS = 10000;
 const RETRY_BACKOFF_MS = 1500;
+const EMPTY_POLL_FLOOR_MS = 250;
 
 let activeTabId = null;
 let lastTabHeartbeatAt = 0;
 let commandLoopRunning = false;
 let commandLoopAbort = null;
+let cachedConfig = null;
+let configLoadPromise = null;
+const tabStates = new Map(); // tabId -> { isPlaying: boolean, updatedAt: number }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,7 +64,7 @@ function normalizeConfig(stored) {
   return { port, token };
 }
 
-async function getConfig() {
+async function loadConfigFromStorage() {
   const defaults = { port: DEFAULT_PORT, token: "" };
   try {
     if (ext?.storage?.sync) {
@@ -81,6 +85,72 @@ async function getConfig() {
   }
 
   return defaults;
+}
+
+async function getConfig() {
+  if (cachedConfig) {
+    return cachedConfig;
+  }
+  if (!configLoadPromise) {
+    configLoadPromise = loadConfigFromStorage()
+      .then((config) => {
+        cachedConfig = config;
+        return config;
+      })
+      .finally(() => {
+        configLoadPromise = null;
+      });
+  }
+  return configLoadPromise;
+}
+
+if (ext?.storage?.onChanged?.addListener) {
+  ext.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "sync" && areaName !== "local") {
+      return;
+    }
+    if (!changes || (!("port" in changes) && !("token" in changes))) {
+      return;
+    }
+    const base = cachedConfig || { port: DEFAULT_PORT, token: "" };
+    cachedConfig = normalizeConfig({
+      port: "port" in changes ? changes.port.newValue : base.port,
+      token: "token" in changes ? changes.token.newValue : base.token
+    });
+  });
+}
+
+function selectActiveTabId(now = Date.now()) {
+  let bestPlayingId = null;
+  let bestPlayingAt = -1;
+  let bestRecentId = null;
+  let bestRecentAt = -1;
+
+  for (const [tabId, state] of tabStates.entries()) {
+    if (now - state.updatedAt >= TAB_HEARTBEAT_TTL_MS * 2) {
+      tabStates.delete(tabId);
+      continue;
+    }
+    if (state.isPlaying && state.updatedAt > bestPlayingAt) {
+      bestPlayingId = tabId;
+      bestPlayingAt = state.updatedAt;
+    }
+    if (state.updatedAt > bestRecentAt) {
+      bestRecentId = tabId;
+      bestRecentAt = state.updatedAt;
+    }
+  }
+
+  return bestPlayingId !== null ? bestPlayingId : bestRecentId;
+}
+
+if (ext?.tabs?.onRemoved?.addListener) {
+  ext.tabs.onRemoved.addListener((tabId) => {
+    tabStates.delete(tabId);
+    if (activeTabId === tabId) {
+      activeTabId = selectActiveTabId();
+    }
+  });
 }
 
 async function forwardState(payload) {
@@ -124,14 +194,16 @@ async function forwardState(payload) {
 }
 
 function pushCommandsToActiveTab(commands) {
-  if (activeTabId === null || !Array.isArray(commands) || commands.length === 0) {
+  const targetTabId = selectActiveTabId() ?? activeTabId;
+  if (targetTabId === null || !Array.isArray(commands) || commands.length === 0) {
     return;
   }
+  activeTabId = targetTabId;
   const message = { type: "ytmusic_execute", commands };
   try {
     const result = (typeof browser !== "undefined" && ext === browser)
-      ? ext.tabs.sendMessage(activeTabId, message)
-      : ext.tabs.sendMessage(activeTabId, message, () => {
+      ? ext.tabs.sendMessage(targetTabId, message)
+      : ext.tabs.sendMessage(targetTabId, message, () => {
           // Ignore closed-tab or unloaded-content-script errors.
           void ext.runtime?.lastError;
         });
@@ -159,7 +231,9 @@ async function runCommandLongPoll() {
       const controller = new AbortController();
       commandLoopAbort = controller;
       const timeoutId = setTimeout(() => controller.abort(), COMMAND_TIMEOUT_MS);
+      const startedAt = Date.now();
       let shouldBackoff = false;
+      let receivedEmptyOK = false;
 
       try {
         const response = await fetch(endpoint, {
@@ -177,6 +251,8 @@ async function runCommandLongPoll() {
             : [];
           if (commands.length > 0) {
             pushCommandsToActiveTab(commands);
+          } else {
+            receivedEmptyOK = true;
           }
         }
       } catch (_) {
@@ -194,6 +270,11 @@ async function runCommandLongPoll() {
       }
       if (shouldBackoff) {
         await sleep(RETRY_BACKOFF_MS);
+      } else if (receivedEmptyOK) {
+        const elapsed = Date.now() - startedAt;
+        if (elapsed < EMPTY_POLL_FLOOR_MS) {
+          await sleep(EMPTY_POLL_FLOOR_MS - elapsed);
+        }
       }
     }
   } finally {
@@ -213,10 +294,15 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  const now = Date.now();
   if (sender?.tab?.id !== undefined && sender.tab.id !== null) {
-    activeTabId = sender.tab.id;
+    tabStates.set(sender.tab.id, {
+      isPlaying: Boolean(message.payload?.isPlaying),
+      updatedAt: now
+    });
+    activeTabId = selectActiveTabId(now);
   }
-  lastTabHeartbeatAt = Date.now();
+  lastTabHeartbeatAt = now;
   ensureCommandLongPoll();
 
   forwardState(message.payload)

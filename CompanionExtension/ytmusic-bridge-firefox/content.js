@@ -1,10 +1,13 @@
 (() => {
   const ext = (typeof browser !== "undefined" && browser?.runtime) ? browser : chrome;
   const POLL_INTERVAL_MS = 2000;
+  const PAUSED_KEEPALIVE_MS = 10000;
   const VIDEO_EVENTS = ["play", "pause", "seeked", "loadedmetadata", "durationchange"];
   let intervalId = null;
   let syncTimerId = null;
   let observedVideo = null;
+  let lastSentSignature = "";
+  let lastSentAt = 0;
 
   function cleanText(value) {
     return typeof value === "string" ? value.trim() : "";
@@ -69,7 +72,7 @@
     }
     syncTimerId = window.setTimeout(() => {
       syncTimerId = null;
-      pollAndSync();
+      pollAndSync(true);
     }, delayMs);
   }
 
@@ -152,6 +155,19 @@
     };
   }
 
+  function payloadSignature(payload) {
+    return [
+      payload.title || "",
+      payload.artist || "",
+      payload.album || "",
+      payload.artworkURL || "",
+      Math.round((payload.duration || 0) * 10),
+      Math.round((payload.position || 0) * 10),
+      payload.isPlaying ? "1" : "0",
+      payload.tabURL || ""
+    ].join("\x1f");
+  }
+
   function executeCommand(command) {
     if (typeof command !== "string") return;
 
@@ -177,7 +193,7 @@
     if (normalized === "play") {
       if (video && video.paused) {
         video.play().catch(() => {});
-      } else if (playPauseBtn && video && video.paused) {
+      } else if (playPauseBtn && !video) {
         playPauseBtn.click();
       }
       return;
@@ -186,7 +202,7 @@
     if (normalized === "pause") {
       if (video && !video.paused) {
         video.pause();
-      } else if (playPauseBtn && video && !video.paused) {
+      } else if (playPauseBtn && !video) {
         playPauseBtn.click();
       }
       return;
@@ -211,15 +227,24 @@
     }
   }
 
-  function pollAndSync() {
+  function pollAndSync(force = false) {
     if (!ext?.runtime?.id) {
       stopPolling();
       return;
     }
 
     const payload = buildPayload();
-    let handled = false;
+    const now = Date.now();
+    const signature = payloadSignature(payload);
 
+    if (!force && !payload.isPlaying && signature === lastSentSignature && now - lastSentAt < PAUSED_KEEPALIVE_MS) {
+      return;
+    }
+
+    lastSentSignature = signature;
+    lastSentAt = now;
+
+    let handled = false;
     const handleResponse = (response) => {
       if (handled) return;
       handled = true;
@@ -264,8 +289,8 @@
     if (ext?.runtime?.onMessage?.addListener) {
       ext.runtime.onMessage.addListener(handleRuntimeMessage);
     }
-    pollAndSync();
-    intervalId = window.setInterval(pollAndSync, POLL_INTERVAL_MS);
+    pollAndSync(true);
+    intervalId = window.setInterval(() => pollAndSync(false), POLL_INTERVAL_MS);
   }
 
   function stopPolling() {
@@ -285,6 +310,11 @@
 
   window.addEventListener("pagehide", stopPolling);
   window.addEventListener("beforeunload", stopPolling);
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+      startPolling();
+    }
+  });
 
   startPolling();
 })();
