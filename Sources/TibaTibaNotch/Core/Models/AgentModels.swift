@@ -166,7 +166,7 @@ public struct AgentDecisionResponseDTO: Codable, Sendable {
     }
 }
 
-public struct AgentRequest: Identifiable, Sendable, Equatable {
+public struct AgentRequest: Identifiable, Sendable, Equatable, Encodable {
     public let id: String
     public let agent: AgentKind
     public let sessionId: String?
@@ -221,7 +221,8 @@ public struct AgentRequest: Identifiable, Sendable, Equatable {
     }
 
     public init(from dto: AgentHookIncomingDTO, createdAt: Date = Date()) {
-        self.id = dto.id ?? UUID().uuidString
+        let trimmedId = dto.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.id = trimmedId.isEmpty ? UUID().uuidString : trimmedId
         self.agent = dto.agent
         self.sessionId = dto.sessionId
         self.interactionType = dto.interactionType
@@ -234,7 +235,8 @@ public struct AgentRequest: Identifiable, Sendable, Equatable {
         self.question = dto.question
         self.options = dto.options ?? []
         self.blocking = dto.blocking ?? true
-        self.timeoutSeconds = dto.timeoutSeconds ?? 120
+        let rawTimeout = dto.timeoutSeconds ?? 120.0
+        self.timeoutSeconds = rawTimeout.isNaN ? 120.0 : min(86_400.0, max(1.0, rawTimeout))
         self.workingDirectory = dto.workingDirectory
         self.createdAt = createdAt
     }

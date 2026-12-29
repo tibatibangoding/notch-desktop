@@ -32,6 +32,7 @@ public actor LocalHookServer {
 
     private var bearerToken: String = ""
     private var listener: NWListener?
+    private var pendingStartResumeBox: StartResumeBox?
     private let listenerQueue = DispatchQueue(
         label: "com.tibatibangoding.tibatibanotch.hookserver.listener",
         qos: .userInitiated
@@ -39,6 +40,13 @@ public actor LocalHookServer {
 
     private var activeHTTPConnections: [UUID: ConnectionBox] = [:]
     private var wsClients: [UUID: ConnectionBox] = [:]
+    private var connectionTasks: [UUID: Task<Void, Never>] = [:]
+
+    private let jsonEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }()
 
     private var onIncomingRequest: IncomingRequestHandler?
     private var onListPending: ListPendingHandler?
@@ -49,8 +57,11 @@ public actor LocalHookServer {
 
     private static let maxHTTPHeaderBytes = 64 * 1024
     private static let maxHTTPBodyBytes = 10 * 1024 * 1024
+    private static let maxActiveHTTPConnections = 64
+    private static let maxWebSocketClients = 16
     private static let receiveChunkSize = 64 * 1024
     private static let httpReadTimeoutNanoseconds: UInt64 = 15_000_000_000
+    private static let listenerStartTimeoutNanoseconds: UInt64 = 5_000_000_000
     private static let webSocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
     public init() {}
@@ -82,9 +93,8 @@ public actor LocalHookServer {
     // MARK: - Lifecycle
 
     public func start(port: UInt16, bearerToken: String = "") async throws {
-        if isRunning {
-            await stop()
-        }
+        // Unconditionally cancel any existing listener/pending start (not only when isRunning).
+        await stop()
 
         self.bearerToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -107,8 +117,16 @@ public actor LocalHookServer {
             throw LocalHookServerError.listenerFailed(error.localizedDescription)
         }
 
-        self.listener = newListener
         let listenerBox = ListenerBox(newListener)
+        let resumeBox = StartResumeBox()
+        self.listener = newListener
+        self.pendingStartResumeBox = resumeBox
+
+        defer {
+            if self.pendingStartResumeBox === resumeBox {
+                self.pendingStartResumeBox = nil
+            }
+        }
 
         newListener.newConnectionHandler = { [weak self] connection in
             let box = ConnectionBox(connection)
@@ -117,41 +135,77 @@ public actor LocalHookServer {
             }
         }
 
-        let resolvedPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            let resumeBox = StartResumeBox(continuation)
-
-            newListener.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready:
-                    let actualPort = listenerBox.listener.port?.rawValue ?? 0
-                    if !resumeBox.tryResumeSuccess(actualPort) {
-                        Task { [weak self] in
-                            await self?.updateStatus(running: true, port: actualPort)
-                        }
-                    }
-                case .failed(let error):
-                    let message = error.localizedDescription
-                    if !resumeBox.tryResumeFailure(LocalHookServerError.listenerFailed(message)) {
-                        Task { [weak self] in
-                            await self?.handleUnexpectedListenerTermination()
-                        }
-                    }
-                case .cancelled:
-                    if !resumeBox.tryResumeFailure(LocalHookServerError.cancelled) {
-                        Task { [weak self] in
-                            await self?.handleUnexpectedListenerTermination()
-                        }
-                    }
-                default:
-                    break
-                }
+        let timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: Self.listenerStartTimeoutNanoseconds)
+            } catch {
+                return
             }
+            guard !Task.isCancelled else { return }
+            if resumeBox.tryResumeFailure(
+                LocalHookServerError.listenerFailed("Timed out waiting for listener to start")
+            ) {
+                listenerBox.listener.cancel()
+                await self?.handleUnexpectedListenerTermination(listenerBox)
+            }
+        }
+        defer { timeoutTask.cancel() }
 
-            newListener.start(queue: listenerQueue)
+        let resolvedPort: UInt16
+        do {
+            resolvedPort = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    guard resumeBox.attachContinuation(continuation) else {
+                        return
+                    }
+
+                    newListener.stateUpdateHandler = { [weak self] state in
+                        switch state {
+                        case .ready:
+                            let actualPort = listenerBox.listener.port?.rawValue ?? 0
+                            if !resumeBox.tryResumeSuccess(actualPort) {
+                                Task { [weak self] in
+                                    await self?.handleListenerReady(listenerBox, port: actualPort)
+                                }
+                            }
+                        case .failed(let error):
+                            let message = error.localizedDescription
+                            if !resumeBox.tryResumeFailure(LocalHookServerError.listenerFailed(message)) {
+                                Task { [weak self] in
+                                    await self?.handleUnexpectedListenerTermination(listenerBox)
+                                }
+                            }
+                        case .cancelled:
+                            if !resumeBox.tryResumeFailure(LocalHookServerError.cancelled) {
+                                Task { [weak self] in
+                                    await self?.handleUnexpectedListenerTermination(listenerBox)
+                                }
+                            }
+                        default:
+                            break
+                        }
+                    }
+
+                    newListener.start(queue: listenerQueue)
+                }
+            } onCancel: {
+                resumeBox.tryResumeFailure(LocalHookServerError.cancelled)
+                listenerBox.listener.cancel()
+            }
+        } catch {
+            if self.listener === newListener {
+                self.listener = nil
+            }
+            newListener.stateUpdateHandler = nil
+            newListener.newConnectionHandler = nil
+            newListener.cancel()
+            throw error
         }
 
         // Confirm this listener is still the active one after awaiting.
-        guard listener === newListener else {
+        guard self.listener === newListener else {
+            newListener.stateUpdateHandler = nil
+            newListener.newConnectionHandler = nil
             newListener.cancel()
             throw LocalHookServerError.cancelled
         }
@@ -160,11 +214,21 @@ public actor LocalHookServer {
     }
 
     public func stop() async {
+        // Explicitly fail any pending start continuation BEFORE clearing stateUpdateHandler.
+        let resumeBox = pendingStartResumeBox
+        pendingStartResumeBox = nil
+        resumeBox?.tryResumeFailure(LocalHookServerError.cancelled)
+
         let currentListener = listener
         listener = nil
         currentListener?.stateUpdateHandler = nil
         currentListener?.newConnectionHandler = nil
         currentListener?.cancel()
+
+        for task in connectionTasks.values {
+            task.cancel()
+        }
+        connectionTasks.removeAll()
 
         for box in activeHTTPConnections.values {
             box.connection.cancel()
@@ -205,10 +269,7 @@ public actor LocalHookServer {
     }
 
     private func buildEventEnvelope(type: String, payloadJSON: String) -> String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let timestamp = iso.string(from: Date())
-
+        let timestamp = HookDateCoder.shared.string(from: Date())
         let escapedType = jsonStringLiteral(type)
         let escapedTimestamp = jsonStringLiteral(timestamp)
         let trimmedPayload = payloadJSON.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,7 +286,7 @@ public actor LocalHookServer {
     }
 
     private func jsonStringLiteral(_ value: String) -> String {
-        guard let data = try? JSONEncoder().encode(value),
+        guard let data = try? jsonEncoder.encode(value),
               let encoded = String(data: data, encoding: .utf8) else {
             return "\"\""
         }
@@ -243,7 +304,13 @@ public actor LocalHookServer {
         }
     }
 
-    private func handleUnexpectedListenerTermination() {
+    private func handleListenerReady(_ listenerBox: ListenerBox, port: UInt16) {
+        guard self.listener === listenerBox.listener else { return }
+        updateStatus(running: true, port: port)
+    }
+
+    private func handleUnexpectedListenerTermination(_ listenerBox: ListenerBox) {
+        guard self.listener === listenerBox.listener else { return }
         listener = nil
         updateStatus(running: false, port: 0)
     }
@@ -251,6 +318,25 @@ public actor LocalHookServer {
     // MARK: - Connection Handling
 
     private func acceptConnection(_ box: ConnectionBox) {
+        guard activeHTTPConnections.count < Self.maxActiveHTTPConnections else {
+            let body = makeJSONData([
+                "error": "service_unavailable",
+                "message": "Too many active HTTP connections"
+            ])
+            let response = makeHTTPResponse(
+                statusCode: 503,
+                reasonPhrase: "Service Unavailable",
+                body: body,
+                contentType: "application/json; charset=utf-8",
+                corsOrigin: nil
+            )
+            box.connection.start(queue: listenerQueue)
+            box.connection.send(content: response, completion: .contentProcessed { _ in
+                box.connection.cancel()
+            })
+            return
+        }
+
         let connectionID = UUID()
         activeHTTPConnections[connectionID] = box
 
@@ -267,33 +353,78 @@ public actor LocalHookServer {
 
         box.connection.start(queue: listenerQueue)
 
-        Task { [weak self] in
-            await self?.processHTTPConnection(id: connectionID, box: box)
+        let task = Task<Void, Never> { [weak self] in
+            guard let self = self else { return }
+            await self.processHTTPConnection(id: connectionID, box: box)
         }
+        connectionTasks[connectionID] = task
     }
 
     private func cleanupConnection(_ id: UUID) {
         activeHTTPConnections.removeValue(forKey: id)
         wsClients.removeValue(forKey: id)
+        connectionTasks.removeValue(forKey: id)?.cancel()
     }
 
     private func removeWebSocketClient(_ id: UUID) {
+        connectionTasks.removeValue(forKey: id)?.cancel()
         if let box = wsClients.removeValue(forKey: id) {
             box.connection.cancel()
         }
     }
 
     private func processHTTPConnection(id: UUID, box: ConnectionBox) async {
-        guard let parsed = await readHTTPRequestWithTimeout(from: box) else {
+        defer {
+            connectionTasks.removeValue(forKey: id)
+        }
+
+        let outcome = await readHTTPRequestWithTimeout(from: box)
+        guard !Task.isCancelled else {
             closeConnection(id: id, box: box)
             return
         }
 
-        let request = parsed.request
-        let leftoverBytes = parsed.leftoverBytes
+        let request: HTTPRequest
+        let leftoverBytes: Data
+        switch outcome {
+        case .request(let parsedRequest, let leftover):
+            request = parsedRequest
+            leftoverBytes = leftover
+        case .error(let statusCode, let reason, let errorCode, let message):
+            let body = makeJSONData([
+                "error": errorCode,
+                "message": message
+            ])
+            await respondAndClose(
+                id: id,
+                box: box,
+                statusCode: statusCode,
+                reason: reason,
+                body: body,
+                corsOrigin: nil
+            )
+            return
+        case .closed:
+            closeConnection(id: id, box: box)
+            return
+        }
+
+        // DNS rebinding protection: validate Host header when present.
+        if let hostHeader = request.headers["host"], !Self.isAllowedHostHeader(hostHeader) {
+            await respondForbidden(id: id, box: box, message: "Disallowed Host header")
+            return
+        }
+
+        // CSWSH & CSRF protection: reject non-empty browser Origin header on /ws and /api/v1/hooks/*.
+        let rawOrigin = request.headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !rawOrigin.isEmpty && (request.path == "/ws" || request.path.hasPrefix("/api/v1/hooks/")) {
+            await respondForbidden(id: id, box: box, message: "Origin header is not permitted on this endpoint")
+            return
+        }
+
         let ytMusicCORSOrigin = Self.allowedCORSOrigin(for: request)
 
-        // Handle CORS preflight without auth only for the YTMusic browser bridge endpoints
+        // Handle CORS preflight without auth only for the YTMusic browser bridge endpoints.
         if request.method == "OPTIONS" &&
             (request.path == "/api/v1/media/ytmusic" || request.path == "/api/v1/media/ytmusic/commands") {
             let response = makeHTTPResponse(
@@ -327,8 +458,13 @@ public actor LocalHookServer {
             )
 
         case ("GET", "/ws"):
-            guard isAuthorized(request) else {
-                await respondUnauthorized(id: id, box: box, corsOrigin: nil)
+            guard await requireAuth(
+                id: id,
+                box: box,
+                request: request,
+                allowQueryToken: true,
+                corsOrigin: nil
+            ) else {
                 return
             }
             await handleWebSocketUpgrade(
@@ -339,29 +475,49 @@ public actor LocalHookServer {
             )
 
         case ("POST", "/api/v1/hooks/request"):
-            guard isAuthorized(request) else {
-                await respondUnauthorized(id: id, box: box, corsOrigin: nil)
+            guard await requireAuth(
+                id: id,
+                box: box,
+                request: request,
+                allowQueryToken: false,
+                corsOrigin: nil
+            ) else {
                 return
             }
             await handleHookRequest(id: id, box: box, body: request.body)
 
         case ("GET", "/api/v1/hooks/pending"):
-            guard isAuthorized(request) else {
-                await respondUnauthorized(id: id, box: box, corsOrigin: nil)
+            guard await requireAuth(
+                id: id,
+                box: box,
+                request: request,
+                allowQueryToken: false,
+                corsOrigin: nil
+            ) else {
                 return
             }
             await handleListPending(id: id, box: box)
 
         case ("POST", "/api/v1/hooks/respond"):
-            guard isAuthorized(request) else {
-                await respondUnauthorized(id: id, box: box, corsOrigin: nil)
+            guard await requireAuth(
+                id: id,
+                box: box,
+                request: request,
+                allowQueryToken: false,
+                corsOrigin: nil
+            ) else {
                 return
             }
             await handleRespondDecision(id: id, box: box, body: request.body)
 
         case ("POST", "/api/v1/media/ytmusic"):
-            guard isAuthorized(request) else {
-                await respondUnauthorized(id: id, box: box, corsOrigin: ytMusicCORSOrigin)
+            guard await requireAuth(
+                id: id,
+                box: box,
+                request: request,
+                allowQueryToken: false,
+                corsOrigin: ytMusicCORSOrigin
+            ) else {
                 return
             }
             await handleYTMusicUpdate(
@@ -372,8 +528,13 @@ public actor LocalHookServer {
             )
 
         case ("GET", "/api/v1/media/ytmusic/commands"):
-            guard isAuthorized(request) else {
-                await respondUnauthorized(id: id, box: box, corsOrigin: ytMusicCORSOrigin)
+            guard await requireAuth(
+                id: id,
+                box: box,
+                request: request,
+                allowQueryToken: false,
+                corsOrigin: ytMusicCORSOrigin
+            ) else {
                 return
             }
             await handleYTMusicWaitCommands(
@@ -398,9 +559,23 @@ public actor LocalHookServer {
         }
     }
 
-    // MARK: - Auth
+    // MARK: - Auth & Origin/Host Validation
 
-    private func isAuthorized(_ request: HTTPRequest) -> Bool {
+    private func requireAuth(
+        id: UUID,
+        box: ConnectionBox,
+        request: HTTPRequest,
+        allowQueryToken: Bool,
+        corsOrigin: String?
+    ) async -> Bool {
+        if isAuthorized(request, allowQueryToken: allowQueryToken) {
+            return true
+        }
+        await respondUnauthorized(id: id, box: box, corsOrigin: corsOrigin)
+        return false
+    }
+
+    private func isAuthorized(_ request: HTTPRequest, allowQueryToken: Bool) -> Bool {
         guard !bearerToken.isEmpty else { return true }
 
         if let authHeader = request.headers["authorization"] {
@@ -413,7 +588,8 @@ public actor LocalHookServer {
             }
         }
 
-        if let queryToken = request.queryItems["token"],
+        if allowQueryToken,
+           let queryToken = request.queryItems["token"],
            constantTimeEquals(queryToken, bearerToken) {
             return true
         }
@@ -422,36 +598,57 @@ public actor LocalHookServer {
     }
 
     private func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
-        let lhsBytes = Array(lhs.utf8)
-        let rhsBytes = Array(rhs.utf8)
-        guard lhsBytes.count == rhsBytes.count else { return false }
+        let lhsDigest = SHA256.hash(data: Data(lhs.utf8))
+        let rhsDigest = SHA256.hash(data: Data(rhs.utf8))
         var diff: UInt8 = 0
-        for index in lhsBytes.indices {
-            diff |= lhsBytes[index] ^ rhsBytes[index]
+        for (a, b) in zip(lhsDigest, rhsDigest) {
+            diff |= a ^ b
         }
         return diff == 0
+    }
+
+    private nonisolated static func isAllowedHostHeader(_ rawHost: String) -> Bool {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("@") else {
+            return false
+        }
+
+        let hostOnly: String
+        if trimmed.hasPrefix("[") {
+            guard let closeBracket = trimmed.firstIndex(of: "]") else { return false }
+            let bracketed = String(trimmed[...closeBracket])
+            let remainder = trimmed[trimmed.index(after: closeBracket)...]
+            if !remainder.isEmpty {
+                guard remainder.hasPrefix(":") else { return false }
+                let portPart = remainder.dropFirst()
+                guard !portPart.isEmpty, let port = Int(portPart), (1...65535).contains(port) else {
+                    return false
+                }
+            }
+            hostOnly = bracketed
+        } else if let colon = trimmed.firstIndex(of: ":") {
+            guard trimmed.lastIndex(of: ":") == colon else { return false }
+            let portPart = trimmed[trimmed.index(after: colon)...]
+            guard !portPart.isEmpty, let port = Int(portPart), (1...65535).contains(port) else {
+                return false
+            }
+            hostOnly = String(trimmed[..<colon])
+        } else {
+            hostOnly = trimmed
+        }
+
+        return hostOnly == "127.0.0.1" || hostOnly == "localhost" || hostOnly == "[::1]"
     }
 
     // MARK: - Route Handlers
 
     private func handleHookRequest(id: UUID, box: ConnectionBox, body: Data) async {
-        let decoder = Self.makeFlexibleDecoder()
         let incomingDTO: AgentHookIncomingDTO
-        do {
-            incomingDTO = try decoder.decode(AgentHookIncomingDTO.self, from: body)
-        } catch {
-            let errorBody = makeJSONData([
-                "error": "invalid_payload",
-                "message": error.localizedDescription
-            ])
-            await respondAndClose(
-                id: id,
-                box: box,
-                statusCode: 400,
-                reason: "Bad Request",
-                body: errorBody,
-                corsOrigin: nil
-            )
+        switch Self.decodePayload(AgentHookIncomingDTO.self, from: body) {
+        case .success(let dto):
+            incomingDTO = dto
+        case .failure(let error):
+            await respondInvalidPayload(id: id, box: box, error: error, corsOrigin: nil)
             return
         }
 
@@ -496,8 +693,7 @@ public actor LocalHookServer {
             )
         }
 
-        let encoder = Self.makeISO8601Encoder()
-        let responseData = (try? encoder.encode(decision.toResponseDTO()))
+        let responseData = (try? jsonEncoder.encode(decision.toResponseDTO()))
             ?? makeJSONData(["error": "encoding_failed"])
 
         await respondAndClose(
@@ -520,7 +716,7 @@ public actor LocalHookServer {
                 await handler(request)
             }
             group.addTask {
-                let clamped = min(timeoutSeconds, 86_400.0)
+                let clamped = min(86_400.0, max(1.0, timeoutSeconds))
                 let nanos = UInt64(clamped * 1_000_000_000.0)
                 try? await Task.sleep(nanoseconds: nanos)
                 return AgentDecision(
@@ -543,9 +739,7 @@ public actor LocalHookServer {
 
     private func handleListPending(id: UUID, box: ConnectionBox) async {
         let pending = await (onListPending?() ?? [])
-        let dtos = pending.map { AgentRequestWireDTO(from: $0) }
-        let encoder = Self.makeISO8601Encoder()
-        let body = (try? encoder.encode(dtos)) ?? Data("[]".utf8)
+        let body = (try? jsonEncoder.encode(pending)) ?? Data("[]".utf8)
 
         await respondAndClose(
             id: id,
@@ -558,23 +752,12 @@ public actor LocalHookServer {
     }
 
     private func handleRespondDecision(id: UUID, box: ConnectionBox, body: Data) async {
-        let decoder = Self.makeFlexibleDecoder()
         let dto: AgentDecisionResponseDTO
-        do {
-            dto = try decoder.decode(AgentDecisionResponseDTO.self, from: body)
-        } catch {
-            let errorBody = makeJSONData([
-                "error": "invalid_payload",
-                "message": error.localizedDescription
-            ])
-            await respondAndClose(
-                id: id,
-                box: box,
-                statusCode: 400,
-                reason: "Bad Request",
-                body: errorBody,
-                corsOrigin: nil
-            )
+        switch Self.decodePayload(AgentDecisionResponseDTO.self, from: body) {
+        case .success(let decoded):
+            dto = decoded
+        case .failure(let error):
+            await respondInvalidPayload(id: id, box: box, error: error, corsOrigin: nil)
             return
         }
 
@@ -626,23 +809,12 @@ public actor LocalHookServer {
         body: Data,
         corsOrigin: String?
     ) async {
-        let decoder = Self.makeFlexibleDecoder()
         let payload: YTMusicBridgePayload
-        do {
-            payload = try decoder.decode(YTMusicBridgePayload.self, from: body)
-        } catch {
-            let errorBody = makeJSONData([
-                "error": "invalid_payload",
-                "message": error.localizedDescription
-            ])
-            await respondAndClose(
-                id: id,
-                box: box,
-                statusCode: 400,
-                reason: "Bad Request",
-                body: errorBody,
-                corsOrigin: corsOrigin
-            )
+        switch Self.decodePayload(YTMusicBridgePayload.self, from: body) {
+        case .success(let decoded):
+            payload = decoded
+        case .failure(let error):
+            await respondInvalidPayload(id: id, box: box, error: error, corsOrigin: corsOrigin)
             return
         }
 
@@ -691,6 +863,22 @@ public actor LocalHookServer {
         request: HTTPRequest,
         leftoverBytes: Data
     ) async {
+        guard wsClients.count < Self.maxWebSocketClients else {
+            let unavailable = makeJSONData([
+                "error": "service_unavailable",
+                "message": "Too many active WebSocket clients"
+            ])
+            await respondAndClose(
+                id: id,
+                box: box,
+                statusCode: 503,
+                reason: "Service Unavailable",
+                body: unavailable,
+                corsOrigin: nil
+            )
+            return
+        }
+
         guard let upgrade = request.headers["upgrade"],
               upgrade.lowercased() == "websocket",
               let secKey = request.headers["sec-websocket-key"],
@@ -736,35 +924,48 @@ public actor LocalHookServer {
     private func runWebSocketReadLoop(id: UUID, box: ConnectionBox, initialBuffer: Data) async {
         var buffer = initialBuffer
 
-        while wsClients[id] != nil {
-            while let frame = WebSocketCodec.decodeNextFrame(from: &buffer) {
-                switch frame.opcode {
-                case 0x8: // Close
-                    let closeFrame = WebSocketCodec.encodeControlFrame(opcode: 0x8, payload: frame.payload)
+        while wsClients[id] != nil && !Task.isCancelled {
+            decodeLoop: while true {
+                switch WebSocketCodec.decodeNextFrame(from: &buffer) {
+                case .frame(let frame):
+                    switch frame.opcode {
+                    case 0x8: // Close
+                        let closeFrame = WebSocketCodec.encodeControlFrame(opcode: 0x8, payload: frame.payload)
+                        try? await sendData(closeFrame, on: box.connection)
+                        removeWebSocketClient(id)
+                        return
+
+                    case 0x9: // Ping
+                        let pongFrame = WebSocketCodec.encodeControlFrame(opcode: 0xA, payload: frame.payload)
+                        try? await sendData(pongFrame, on: box.connection)
+
+                    case 0xA: // Pong
+                        continue
+
+                    case 0x1: // Text
+                        if let text = String(data: frame.payload, encoding: .utf8),
+                           text.trimmingCharacters(in: .whitespacesAndNewlines) == "ping" {
+                            let reply = WebSocketCodec.encodeTextFrame("{\"type\":\"pong\"}")
+                            try? await sendData(reply, on: box.connection)
+                        }
+
+                    default:
+                        continue
+                    }
+
+                case .protocolError(let closeCode, let reason):
+                    let closeFrame = WebSocketCodec.encodeCloseFrame(code: closeCode, reason: reason)
                     try? await sendData(closeFrame, on: box.connection)
                     removeWebSocketClient(id)
                     return
 
-                case 0x9: // Ping
-                    let pongFrame = WebSocketCodec.encodeControlFrame(opcode: 0xA, payload: frame.payload)
-                    try? await sendData(pongFrame, on: box.connection)
-
-                case 0xA: // Pong
-                    continue
-
-                case 0x1: // Text
-                    if let text = String(data: frame.payload, encoding: .utf8),
-                       text.trimmingCharacters(in: .whitespacesAndNewlines) == "ping" {
-                        let reply = WebSocketCodec.encodeTextFrame("{\"type\":\"pong\"}")
-                        try? await sendData(reply, on: box.connection)
-                    }
-
-                default:
-                    continue
+                case .needMoreData:
+                    break decodeLoop
                 }
             }
 
             do {
+                try Task.checkCancellation()
                 let chunk = try await receiveChunk(from: box.connection)
                 guard let chunk = chunk, !chunk.isEmpty else {
                     removeWebSocketClient(id)
@@ -780,21 +981,27 @@ public actor LocalHookServer {
 
     // MARK: - Low-Level HTTP IO
 
+    private enum HTTPReadOutcome: Sendable {
+        case request(HTTPRequest, leftoverBytes: Data)
+        case error(statusCode: Int, reason: String, errorCode: String, message: String)
+        case closed
+    }
+
     private enum HTTPReadRaceResult: Sendable {
-        case completed((request: HTTPRequest, leftoverBytes: Data)?)
+        case completed(HTTPReadOutcome)
         case timedOut
     }
 
     private func readHTTPRequestWithTimeout(
         from box: ConnectionBox,
         timeoutNanoseconds: UInt64 = LocalHookServer.httpReadTimeoutNanoseconds
-    ) async -> (request: HTTPRequest, leftoverBytes: Data)? {
+    ) async -> HTTPReadOutcome {
         await withTaskGroup(of: HTTPReadRaceResult.self) { group in
             group.addTask {
                 do {
                     return .completed(try await self.readHTTPRequest(from: box.connection))
                 } catch {
-                    return .completed(nil)
+                    return .completed(.closed)
                 }
             }
             group.addTask {
@@ -802,7 +1009,7 @@ public actor LocalHookServer {
                     try await Task.sleep(nanoseconds: timeoutNanoseconds)
                     return .timedOut
                 } catch {
-                    return .completed(nil)
+                    return .completed(.closed)
                 }
             }
 
@@ -810,17 +1017,17 @@ public actor LocalHookServer {
             group.cancelAll()
 
             switch winner {
-            case .completed(let parsed):
-                return parsed
+            case .completed(let outcome):
+                return outcome
             case .timedOut, .none:
                 // Cancel the connection so any pending NWConnection.receive continuation unwinds.
                 box.connection.cancel()
-                return nil
+                return .closed
             }
         }
     }
 
-    private func readHTTPRequest(from connection: NWConnection) async throws -> (request: HTTPRequest, leftoverBytes: Data)? {
+    private func readHTTPRequest(from connection: NWConnection) async throws -> HTTPReadOutcome {
         var buffer = Data()
         let separator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
 
@@ -831,43 +1038,132 @@ public actor LocalHookServer {
                 break
             }
             if buffer.count > Self.maxHTTPHeaderBytes {
-                return nil
+                return .error(
+                    statusCode: 431,
+                    reason: "Request Header Fields Too Large",
+                    errorCode: "headers_too_large",
+                    message: "HTTP headers exceed \(Self.maxHTTPHeaderBytes) bytes"
+                )
             }
+            try Task.checkCancellation()
             guard let chunk = try await receiveChunk(from: connection), !chunk.isEmpty else {
-                return nil
+                return .closed
             }
             buffer.append(chunk)
         }
 
-        guard let headerRange = headerEndRange else { return nil }
+        guard let headerRange = headerEndRange else { return .closed }
         let headerData = buffer.subdata(in: buffer.startIndex..<headerRange.lowerBound)
+        guard headerData.count <= Self.maxHTTPHeaderBytes else {
+            return .error(
+                statusCode: 431,
+                reason: "Request Header Fields Too Large",
+                errorCode: "headers_too_large",
+                message: "HTTP headers exceed \(Self.maxHTTPHeaderBytes) bytes"
+            )
+        }
         guard let headerText = String(data: headerData, encoding: .utf8) else {
-            return nil
+            return .error(
+                statusCode: 400,
+                reason: "Bad Request",
+                errorCode: "invalid_headers",
+                message: "HTTP headers must be valid UTF-8"
+            )
         }
 
         let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard let requestLine = lines.first else { return .closed }
         let requestParts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard requestParts.count >= 2 else { return nil }
+        guard requestParts.count >= 2 else {
+            return .error(
+                statusCode: 400,
+                reason: "Bad Request",
+                errorCode: "invalid_request_line",
+                message: "Malformed HTTP request line"
+            )
+        }
 
         let method = String(requestParts[0]).uppercased()
         let rawTarget = String(requestParts[1])
 
+        guard let (path, queryItems) = Self.parseTarget(rawTarget) else {
+            return .error(
+                statusCode: 400,
+                reason: "Bad Request",
+                errorCode: "invalid_target",
+                message: "Request target must start with '/' or be a loopback HTTP URL"
+            )
+        }
+
         var headers: [String: String] = [:]
+        var parsedContentLengths: [Int] = []
         for line in lines.dropFirst() {
             guard let colonIndex = line.firstIndex(of: ":") else { continue }
             let name = line[..<colonIndex].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colonIndex)...].trimmingCharacters(in: .whitespaces)
+
+            if name == "content-length" {
+                guard !value.isEmpty,
+                      value.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                      let parsedLength = Int(value),
+                      parsedLength >= 0 else {
+                    return .error(
+                        statusCode: 400,
+                        reason: "Bad Request",
+                        errorCode: "invalid_content_length",
+                        message: "Content-Length must be a valid non-negative integer"
+                    )
+                }
+                parsedContentLengths.append(parsedLength)
+            }
             headers[name] = value
         }
 
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-        guard contentLength >= 0, contentLength <= Self.maxHTTPBodyBytes else {
-            return nil
+        if let transferEncoding = headers["transfer-encoding"]?.lowercased(),
+           transferEncoding.contains("chunked") {
+            return .error(
+                statusCode: 501,
+                reason: "Not Implemented",
+                errorCode: "not_implemented",
+                message: "Transfer-Encoding: chunked is not supported"
+            )
+        }
+
+        let contentLength: Int
+        if parsedContentLengths.isEmpty {
+            contentLength = 0
+        } else if let first = parsedContentLengths.first,
+                  parsedContentLengths.allSatisfy({ $0 == first }) {
+            contentLength = first
+        } else {
+            return .error(
+                statusCode: 400,
+                reason: "Bad Request",
+                errorCode: "invalid_content_length",
+                message: "Conflicting duplicate Content-Length headers"
+            )
+        }
+
+        guard contentLength <= Self.maxHTTPBodyBytes else {
+            return .error(
+                statusCode: 413,
+                reason: "Payload Too Large",
+                errorCode: "payload_too_large",
+                message: "Request body exceeds \(Self.maxHTTPBodyBytes) bytes"
+            )
         }
 
         var bodyBuffer = Data(buffer[headerRange.upperBound...])
+
+        if contentLength > 0,
+           bodyBuffer.count < contentLength,
+           let expectHeader = headers["expect"]?.lowercased(),
+           expectHeader == "100-continue" {
+            try await sendData(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), on: connection)
+        }
+
         while bodyBuffer.count < contentLength {
+            try Task.checkCancellation()
             guard let chunk = try await receiveChunk(from: connection), !chunk.isEmpty else {
                 break
             }
@@ -883,10 +1179,9 @@ public actor LocalHookServer {
             body = bodyBuffer.prefix(contentLength)
             leftover = Data(bodyBuffer.dropFirst(contentLength))
         } else {
-            return nil
+            return .closed
         }
 
-        let (path, queryItems) = parseTarget(rawTarget)
         let request = HTTPRequest(
             method: method,
             path: path,
@@ -894,14 +1189,27 @@ public actor LocalHookServer {
             headers: headers,
             body: body
         )
-        return (request, leftover)
+        return .request(request, leftoverBytes: leftover)
     }
 
-    private func parseTarget(_ rawTarget: String) -> (String, [String: String]) {
-        guard let components = URLComponents(string: "http://127.0.0.1\(rawTarget)") else {
-            let parts = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-            return (String(parts[0]), [:])
+    private nonisolated static func parseTarget(_ rawTarget: String) -> (String, [String: String])? {
+        let components: URLComponents
+        if rawTarget.hasPrefix("/") {
+            guard let parsed = URLComponents(string: "http://127.0.0.1\(rawTarget)") else {
+                return nil
+            }
+            components = parsed
+        } else {
+            let lowered = rawTarget.lowercased()
+            guard (lowered.hasPrefix("http://") || lowered.hasPrefix("https://")),
+                  let parsed = URLComponents(string: rawTarget),
+                  let host = parsed.host?.lowercased(),
+                  host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" else {
+                return nil
+            }
+            components = parsed
         }
+
         var items: [String: String] = [:]
         for item in components.queryItems ?? [] {
             items[item.name] = item.value ?? ""
@@ -911,7 +1219,8 @@ public actor LocalHookServer {
     }
 
     private func receiveChunk(from connection: NWConnection) async throws -> Data? {
-        try await withCheckedThrowingContinuation { continuation in
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
             connection.receive(
                 minimumIncompleteLength: 1,
                 maximumLength: Self.receiveChunkSize
@@ -956,6 +1265,41 @@ public actor LocalHookServer {
         )
     }
 
+    private func respondForbidden(id: UUID, box: ConnectionBox, message: String) async {
+        let body = makeJSONData([
+            "error": "forbidden",
+            "message": message
+        ])
+        await respondAndClose(
+            id: id,
+            box: box,
+            statusCode: 403,
+            reason: "Forbidden",
+            body: body,
+            corsOrigin: nil
+        )
+    }
+
+    private func respondInvalidPayload(
+        id: UUID,
+        box: ConnectionBox,
+        error: Error,
+        corsOrigin: String?
+    ) async {
+        let errorBody = makeJSONData([
+            "error": "invalid_payload",
+            "message": error.localizedDescription
+        ])
+        await respondAndClose(
+            id: id,
+            box: box,
+            statusCode: 400,
+            reason: "Bad Request",
+            body: errorBody,
+            corsOrigin: corsOrigin
+        )
+    }
+
     private func respondAndClose(
         id: UUID,
         box: ConnectionBox,
@@ -978,6 +1322,7 @@ public actor LocalHookServer {
     private func closeConnection(id: UUID, box: ConnectionBox) {
         activeHTTPConnections.removeValue(forKey: id)
         wsClients.removeValue(forKey: id)
+        connectionTasks.removeValue(forKey: id)?.cancel()
         box.connection.cancel()
     }
 
@@ -1037,15 +1382,15 @@ public actor LocalHookServer {
         (try? JSONSerialization.data(withJSONObject: dictionary, options: [])) ?? Data("{}".utf8)
     }
 
-    // MARK: - Coders
+    // MARK: - Nonisolated Decoding Helpers
 
-    private static func makeISO8601Encoder() -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return encoder
+    private nonisolated static func decodePayload<T: Decodable>(_ type: T.Type, from data: Data) -> Result<T, Error> {
+        Result {
+            try makeFlexibleDecoder().decode(type, from: data)
+        }
     }
 
-    private static func makeFlexibleDecoder() -> JSONDecoder {
+    private nonisolated static func makeFlexibleDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
@@ -1053,14 +1398,7 @@ public actor LocalHookServer {
                 return Date(timeIntervalSince1970: seconds)
             }
             let string = try container.decode(String.self)
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = fractional.date(from: string) {
-                return date
-            }
-            let standard = ISO8601DateFormatter()
-            standard.formatOptions = [.withInternetDateTime]
-            if let date = standard.date(from: string) {
+            if let date = HookDateCoder.shared.date(from: string) {
                 return date
             }
             throw DecodingError.dataCorruptedError(
@@ -1082,41 +1420,33 @@ private struct HTTPRequest: Sendable {
     let body: Data
 }
 
-private struct AgentRequestWireDTO: Encodable, Sendable {
-    let id: String
-    let agent: AgentKind
-    let sessionId: String?
-    let interactionType: AgentInteractionType
-    let title: String
-    let toolName: String?
-    let commandPreview: String?
-    let argumentsJSON: String?
-    let planSummary: String?
-    let planSteps: [String]
-    let question: String?
-    let options: [String]
-    let blocking: Bool
-    let timeoutSeconds: Double
-    let workingDirectory: String?
-    let createdAt: Date
+private final class HookDateCoder: @unchecked Sendable {
+    static let shared = HookDateCoder()
 
-    init(from request: AgentRequest) {
-        self.id = request.id
-        self.agent = request.agent
-        self.sessionId = request.sessionId
-        self.interactionType = request.interactionType
-        self.title = request.title
-        self.toolName = request.toolName
-        self.commandPreview = request.commandPreview
-        self.argumentsJSON = request.argumentsJSON
-        self.planSummary = request.planSummary
-        self.planSteps = request.planSteps
-        self.question = request.question
-        self.options = request.options
-        self.blocking = request.blocking
-        self.timeoutSeconds = request.timeoutSeconds
-        self.workingDirectory = request.workingDirectory
-        self.createdAt = request.createdAt
+    private let lock = NSLock()
+    private let fractional: ISO8601DateFormatter
+    private let standard: ISO8601DateFormatter
+
+    private init() {
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.fractional = frac
+
+        let std = ISO8601DateFormatter()
+        std.formatOptions = [.withInternetDateTime]
+        self.standard = std
+    }
+
+    func string(from date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return fractional.string(from: date)
+    }
+
+    func date(from string: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fractional.date(from: string) ?? standard.date(from: string)
     }
 }
 
@@ -1139,45 +1469,75 @@ private final class ConnectionBox: @unchecked Sendable {
 private final class StartResumeBox: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<UInt16, Error>?
+    private var earlyResult: Result<UInt16, Error>?
+    private var didFinish = false
 
-    init(_ continuation: CheckedContinuation<UInt16, Error>) {
+    init() {}
+
+    @discardableResult
+    func attachContinuation(_ continuation: CheckedContinuation<UInt16, Error>) -> Bool {
+        lock.lock()
+        if let result = earlyResult {
+            earlyResult = nil
+            didFinish = true
+            lock.unlock()
+            continuation.resume(with: result)
+            return false
+        }
         self.continuation = continuation
+        lock.unlock()
+        return true
     }
 
     @discardableResult
     func tryResumeSuccess(_ port: UInt16) -> Bool {
-        lock.lock()
-        guard let cont = continuation else {
-            lock.unlock()
-            return false
-        }
-        continuation = nil
-        lock.unlock()
-        cont.resume(returning: port)
-        return true
+        tryResume(.success(port))
     }
 
     @discardableResult
     func tryResumeFailure(_ error: Error) -> Bool {
+        tryResume(.failure(error))
+    }
+
+    private func tryResume(_ result: Result<UInt16, Error>) -> Bool {
         lock.lock()
-        guard let cont = continuation else {
+        if didFinish {
             lock.unlock()
             return false
         }
-        continuation = nil
+        if let cont = continuation {
+            continuation = nil
+            didFinish = true
+            lock.unlock()
+            cont.resume(with: result)
+            return true
+        }
+        if earlyResult == nil {
+            earlyResult = result
+            didFinish = true
+            lock.unlock()
+            return true
+        }
         lock.unlock()
-        cont.resume(throwing: error)
-        return true
+        return false
     }
 }
 
 // MARK: - RFC 6455 WebSocket Codec
 
 private enum WebSocketCodec {
+    static let maxFrameSize: UInt64 = 10 * 1024 * 1024
+
     struct Frame: Sendable {
         let fin: Bool
         let opcode: UInt8
         let payload: Data
+    }
+
+    enum DecodeResult: Sendable {
+        case frame(Frame)
+        case needMoreData
+        case protocolError(closeCode: UInt16, reason: String)
     }
 
     static func computeAcceptKey(for clientKey: String, guid: String) -> String {
@@ -1193,6 +1553,16 @@ private enum WebSocketCodec {
     static func encodeControlFrame(opcode: UInt8, payload: Data) -> Data {
         let capped = payload.prefix(125)
         return encodeFrame(opcode: opcode, payload: Data(capped))
+    }
+
+    static func encodeCloseFrame(code: UInt16, reason: String = "") -> Data {
+        var payload = Data()
+        var bigEndianCode = code.bigEndian
+        withUnsafeBytes(of: &bigEndianCode) { payload.append(contentsOf: $0) }
+        if !reason.isEmpty {
+            payload.append(Data(reason.utf8).prefix(123))
+        }
+        return encodeControlFrame(opcode: 0x8, payload: payload)
     }
 
     private static func encodeFrame(opcode: UInt8, payload: Data) -> Data {
@@ -1216,53 +1586,107 @@ private enum WebSocketCodec {
         return frame
     }
 
-    static func decodeNextFrame(from buffer: inout Data) -> Frame? {
-        guard buffer.count >= 2 else { return nil }
-        let bytes = [UInt8](buffer)
+    static func decodeNextFrame(from buffer: inout Data) -> DecodeResult {
+        let totalCount = buffer.count
+        guard totalCount >= 2 else { return .needMoreData }
 
-        let fin = (bytes[0] & 0x80) != 0
-        let opcode = bytes[0] & 0x0F
-        let masked = (bytes[1] & 0x80) != 0
-        var payloadLength = UInt64(bytes[1] & 0x7F)
-        var offset = 2
-
-        if payloadLength == 126 {
-            guard bytes.count >= offset + 2 else { return nil }
-            payloadLength = (UInt64(bytes[offset]) << 8) | UInt64(bytes[offset + 1])
-            offset += 2
-        } else if payloadLength == 127 {
-            guard bytes.count >= offset + 8 else { return nil }
-            payloadLength = 0
-            for i in 0..<8 {
-                payloadLength = (payloadLength << 8) | UInt64(bytes[offset + i])
+        let inspection: (consumed: Int, result: DecodeResult) = buffer.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return (0, .needMoreData)
             }
-            offset += 8
-        }
 
-        // Guard against absurd frames on loopback.
-        guard payloadLength <= 10 * 1024 * 1024 else {
-            buffer.removeAll()
-            return nil
-        }
+            let b0 = base[0]
+            let b1 = base[1]
 
-        var maskKey: [UInt8] = []
-        if masked {
-            guard bytes.count >= offset + 4 else { return nil }
-            maskKey = Array(bytes[offset..<(offset + 4)])
-            offset += 4
-        }
-
-        let lengthInt = Int(payloadLength)
-        guard bytes.count >= offset + lengthInt else { return nil }
-
-        var payload = Array(bytes[offset..<(offset + lengthInt)])
-        if masked {
-            for index in payload.indices {
-                payload[index] ^= maskKey[index % 4]
+            if (b0 & 0x70) != 0 {
+                return (0, .protocolError(closeCode: 1002, reason: "Non-zero RSV bits"))
             }
+
+            let fin = (b0 & 0x80) != 0
+            let opcode = b0 & 0x0F
+            let masked = (b1 & 0x80) != 0
+            let isValidOpcode = (opcode == 0x0 || opcode == 0x1 || opcode == 0x2 ||
+                opcode == 0x8 || opcode == 0x9 || opcode == 0xA)
+            if !isValidOpcode {
+                return (0, .protocolError(closeCode: 1002, reason: "Invalid WebSocket opcode"))
+            }
+
+            let isControlFrame = (opcode & 0x08) != 0
+            if isControlFrame && !fin {
+                return (0, .protocolError(closeCode: 1002, reason: "Fragmented control frame"))
+            }
+
+            var payloadLength = UInt64(b1 & 0x7F)
+            var offset = 2
+
+            if payloadLength == 126 {
+                guard totalCount >= offset + 2 else { return (0, .needMoreData) }
+                payloadLength = (UInt64(base[offset]) << 8) | UInt64(base[offset + 1])
+                offset += 2
+            } else if payloadLength == 127 {
+                guard totalCount >= offset + 8 else { return (0, .needMoreData) }
+                if (base[offset] & 0x80) != 0 {
+                    return (0, .protocolError(closeCode: 1002, reason: "Invalid 64-bit payload length"))
+                }
+                payloadLength = 0
+                for i in 0..<8 {
+                    payloadLength = (payloadLength << 8) | UInt64(base[offset + i])
+                }
+                offset += 8
+            }
+
+            if isControlFrame && payloadLength > 125 {
+                return (0, .protocolError(closeCode: 1002, reason: "Control frame payload exceeds 125 bytes"))
+            }
+
+            guard payloadLength <= maxFrameSize else {
+                return (0, .protocolError(closeCode: 1009, reason: "Frame exceeds maximum allowed size"))
+            }
+
+            var mask0: UInt8 = 0
+            var mask1: UInt8 = 0
+            var mask2: UInt8 = 0
+            var mask3: UInt8 = 0
+            if masked {
+                guard totalCount >= offset + 4 else { return (0, .needMoreData) }
+                mask0 = base[offset]
+                mask1 = base[offset + 1]
+                mask2 = base[offset + 2]
+                mask3 = base[offset + 3]
+                offset += 4
+            }
+
+            let lengthInt = Int(payloadLength)
+            guard totalCount >= offset + lengthInt else { return (0, .needMoreData) }
+
+            var payload = Data(count: lengthInt)
+            if lengthInt > 0 {
+                payload.withUnsafeMutableBytes { destRaw in
+                    guard let dest = destRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    let src = base.advanced(by: offset)
+                    if masked {
+                        for i in 0..<lengthInt {
+                            let key: UInt8
+                            switch i & 3 {
+                            case 0: key = mask0
+                            case 1: key = mask1
+                            case 2: key = mask2
+                            default: key = mask3
+                            }
+                            dest[i] = src[i] ^ key
+                        }
+                    } else {
+                        dest.update(from: src, count: lengthInt)
+                    }
+                }
+            }
+
+            return (offset + lengthInt, .frame(Frame(fin: fin, opcode: opcode, payload: payload)))
         }
 
-        buffer.removeSubrange(buffer.startIndex..<(buffer.index(buffer.startIndex, offsetBy: offset + lengthInt)))
-        return Frame(fin: fin, opcode: opcode, payload: Data(payload))
+        if inspection.consumed > 0 {
+            buffer.removeSubrange(buffer.startIndex..<buffer.index(buffer.startIndex, offsetBy: inspection.consumed))
+        }
+        return inspection.result
     }
 }
