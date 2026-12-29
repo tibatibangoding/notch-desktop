@@ -2,14 +2,27 @@ import Combine
 import Foundation
 
 @MainActor
+public final class MediaProgressState: ObservableObject {
+    @Published public var displayPosition: TimeInterval = 0
+
+    public init(displayPosition: TimeInterval = 0) {
+        self.displayPosition = displayPosition
+    }
+}
+
+@MainActor
 public final class MediaControllerManager: ObservableObject {
     @Published public private(set) var activeTrack: MediaTrack?
     @Published public private(set) var activeSource: MediaSource = .appleMusic
     @Published public private(set) var availableSources: [MediaSource] = []
     @Published public private(set) var tracksBySource: [MediaSource: MediaTrack] = [:]
-    @Published public private(set) var displayPosition: TimeInterval = 0
     @Published public private(set) var isYTMusicBridgeConnected: Bool = false
     @Published public var userSelectedSource: MediaSource?
+
+    public let progressState = MediaProgressState()
+    public var displayPosition: TimeInterval {
+        progressState.displayPosition
+    }
 
     public let appleMusic: AppleMusicProvider
     public let spotify: SpotifyProvider
@@ -19,7 +32,7 @@ public final class MediaControllerManager: ObservableObject {
     private let settingsStore: SettingsStore
     private let providers: [MediaSource: any MediaProvider]
 
-    private nonisolated(unsafe) var positionTimer: Timer?
+    private nonisolated(unsafe) var positionTask: Task<Void, Never>?
     private nonisolated(unsafe) var settingsCancellable: AnyCancellable?
     private nonisolated(unsafe) var visibilityCancellable: AnyCancellable?
     private var isStarted = false
@@ -36,9 +49,9 @@ public final class MediaControllerManager: ObservableObject {
         self.appState = appState
         self.settingsStore = settingsStore
 
-        let resolvedAppleMusic = appleMusic ?? AppleMusicProvider()
-        let resolvedSpotify = spotify ?? SpotifyProvider()
-        let resolvedYouTubeMusic = youtubeMusic ?? YouTubeMusicProvider()
+        let resolvedAppleMusic = (customProviders?[.appleMusic] as? AppleMusicProvider) ?? appleMusic ?? AppleMusicProvider()
+        let resolvedSpotify = (customProviders?[.spotify] as? SpotifyProvider) ?? spotify ?? SpotifyProvider()
+        let resolvedYouTubeMusic = (customProviders?[.youtubeMusic] as? YouTubeMusicProvider) ?? youtubeMusic ?? YouTubeMusicProvider()
 
         self.appleMusic = resolvedAppleMusic
         self.spotify = resolvedSpotify
@@ -55,11 +68,11 @@ public final class MediaControllerManager: ObservableObject {
             }
         }
         self.providers = map
-        self.activeSource = settingsStore.settings.mediaPriority.first ?? .appleMusic
+        self.activeSource = MediaSource.normalizedPriority(settingsStore.settings.mediaPriority).first ?? .appleMusic
     }
 
     deinit {
-        positionTimer?.invalidate()
+        positionTask?.cancel()
         settingsCancellable?.cancel()
         visibilityCancellable?.cancel()
     }
@@ -70,14 +83,21 @@ public final class MediaControllerManager: ObservableObject {
 
         for (source, provider) in providers {
             provider.onUpdate = { [weak self] track in
-                Task { @MainActor [weak self] in
-                    self?.handleProviderUpdate(source: source, track: track)
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleProviderUpdate(source: source, track: track)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleProviderUpdate(source: source, track: track)
+                    }
                 }
             }
             provider.startObserving()
         }
 
         settingsCancellable = settingsStore.$settings
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.recomputeActiveSource()
@@ -94,6 +114,7 @@ public final class MediaControllerManager: ObservableObject {
             notchState.isExpanded && selectedTab == .media
         }
         .removeDuplicates()
+        .dropFirst()
         .receive(on: DispatchQueue.main)
         .sink { [weak self] isVisible in
             self?.handleMediaTabVisibilityChanged(isVisible)
@@ -145,7 +166,13 @@ public final class MediaControllerManager: ObservableObject {
     }
 
     public func selectSource(_ source: MediaSource) {
-        userSelectedSource = source
+        if tracksBySource[source] != nil {
+            if userSelectedSource != source {
+                userSelectedSource = source
+            }
+        } else if userSelectedSource != nil {
+            userSelectedSource = nil
+        }
         recomputeActiveSource()
     }
 
@@ -158,7 +185,10 @@ public final class MediaControllerManager: ObservableObject {
         Task { @MainActor [weak self] in
             await provider.send(command)
             guard let self = self else { return }
-            self.isYTMusicBridgeConnected = self.youtubeMusic.isBridgeConnected
+            let connected = self.youtubeMusic.isBridgeConnected
+            if self.isYTMusicBridgeConnected != connected {
+                self.isYTMusicBridgeConnected = connected
+            }
         }
     }
 
@@ -170,20 +200,32 @@ public final class MediaControllerManager: ObservableObject {
             clamped = max(0, seconds)
         }
 
-        displayPosition = clamped
+        if progressState.displayPosition != clamped {
+            progressState.displayPosition = clamped
+        }
         send(.seek(clamped))
     }
 
     public func recomputeActiveSource() {
-        let priority = normalizedPriority()
+        let priority = MediaSource.normalizedPriority(settingsStore.settings.mediaPriority)
 
-        isYTMusicBridgeConnected = youtubeMusic.isBridgeConnected
+        let connected = youtubeMusic.isBridgeConnected
+        if isYTMusicBridgeConnected != connected {
+            isYTMusicBridgeConnected = connected
+        }
 
-        availableSources = priority.filter { source in
+        let newAvailable = priority.filter { source in
             if let provider = providers[source], provider.isAvailable {
                 return true
             }
             return tracksBySource[source] != nil
+        }
+        if availableSources != newAvailable {
+            availableSources = newAvailable
+        }
+
+        if let chosen = userSelectedSource, tracksBySource[chosen] == nil {
+            userSelectedSource = nil
         }
 
         let resolvedSource: MediaSource
@@ -197,13 +239,19 @@ public final class MediaControllerManager: ObservableObject {
             resolvedSource = priority.first ?? .appleMusic
         }
 
-        activeSource = resolvedSource
-        activeTrack = tracksBySource[resolvedSource]
+        if activeSource != resolvedSource {
+            activeSource = resolvedSource
+        }
+        let resolvedTrack = tracksBySource[resolvedSource]
+        if activeTrack != resolvedTrack {
+            activeTrack = resolvedTrack
+        }
         syncDisplayPositionFromActiveTrack()
         syncAppStateAndTimer()
     }
 
     private func handleProviderUpdate(source: MediaSource, track: MediaTrack?) {
+        guard isStarted else { return }
         if let track = track {
             tracksBySource[source] = track
         } else {
@@ -235,33 +283,27 @@ public final class MediaControllerManager: ObservableObject {
             return
         }
 
-        let updated = MediaTrack(
-            title: current.title,
-            artist: current.artist,
-            album: current.album,
-            artworkData: current.artworkData,
-            artworkURL: current.artworkURL,
-            duration: current.duration,
-            position: newPosition,
+        let updated = current.updating(
             isPlaying: newIsPlaying,
-            source: current.source,
+            position: newPosition,
             updatedAt: Date()
         )
 
         tracksBySource[source] = updated
         if activeSource == source {
             activeTrack = updated
-            displayPosition = newPosition
+            if progressState.displayPosition != newPosition {
+                progressState.displayPosition = newPosition
+            }
             syncAppStateAndTimer()
         }
     }
 
     private func syncDisplayPositionFromActiveTrack() {
-        guard let track = activeTrack else {
-            displayPosition = 0
-            return
+        let newPosition = activeTrack.map { extrapolatedPosition(for: $0) } ?? 0
+        if progressState.displayPosition != newPosition {
+            progressState.displayPosition = newPosition
         }
-        displayPosition = extrapolatedPosition(for: track)
     }
 
     private func extrapolatedPosition(for track: MediaTrack) -> TimeInterval {
@@ -282,16 +324,33 @@ public final class MediaControllerManager: ObservableObject {
 
         if becameVisible {
             syncDisplayPositionFromActiveTrack()
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isStarted else { return }
+                await self.refreshNonYouTubeProviders()
+            }
         }
 
         syncAppStateAndTimer()
+    }
+
+    private func refreshNonYouTubeProviders() async {
+        for (source, provider) in providers where source != .youtubeMusic && provider.isAvailable {
+            await provider.refresh()
+        }
     }
 
     private func syncAppStateAndTimer() {
         let isPlaying = activeTrack?.isPlaying == true
         let hasPausedTrack = activeTrack != nil && !settingsStore.settings.autoHideMediaWhenPaused
         let isMediaActive = isPlaying || hasPausedTrack
-        appState.isMediaPlaying = isMediaActive
+        if appState.isMediaPlaying != isMediaActive {
+            appState.isMediaPlaying = isMediaActive
+        }
+
+        let isAudioPlaying = activeTrack?.isPlaying ?? false
+        if appState.isMediaAudioPlaying != isAudioPlaying {
+            appState.isMediaAudioPlaying = isAudioPlaying
+        }
 
         let artworkData = isMediaActive ? activeTrack?.artworkData : nil
         if appState.activeMediaArtworkData != artworkData {
@@ -311,19 +370,19 @@ public final class MediaControllerManager: ObservableObject {
     }
 
     private func startPositionTimerIfNeeded() {
-        guard positionTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.tickPosition()
+        guard positionTask == nil else { return }
+        positionTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self = self else { break }
+                self.tickPosition()
             }
         }
-        timer.tolerance = 0.2
-        positionTimer = timer
     }
 
     private func stopPositionTimer() {
-        positionTimer?.invalidate()
-        positionTimer = nil
+        positionTask?.cancel()
+        positionTask = nil
     }
 
     private func tickPosition() {
@@ -331,14 +390,9 @@ public final class MediaControllerManager: ObservableObject {
             stopPositionTimer()
             return
         }
-        displayPosition = extrapolatedPosition(for: track)
-    }
-
-    private func normalizedPriority() -> [MediaSource] {
-        var ordered = settingsStore.settings.mediaPriority
-        for source in MediaSource.allCases where !ordered.contains(source) {
-            ordered.append(source)
+        let next = extrapolatedPosition(for: track)
+        if progressState.displayPosition != next {
+            progressState.displayPosition = next
         }
-        return ordered
     }
 }

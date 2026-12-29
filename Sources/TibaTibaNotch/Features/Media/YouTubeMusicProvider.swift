@@ -23,23 +23,21 @@ public struct YouTubeOEmbedMetadata: Sendable, Equatable {
 }
 
 @MainActor
-public final class YouTubeMusicProvider: MediaProvider {
+public final class YouTubeMusicProvider: MediaProvider, ObservableObject {
     public static let bridgeTimeoutSeconds: TimeInterval = 15.0
     private enum Constants {
         static let maxPendingCommands = 20
-        static let browserDiscoveryIntervalSeconds: TimeInterval = 60.0
+        static let browserDiscoveryIntervalSeconds: TimeInterval = 300.0
         static let jsUnsupportedTTLSeconds: TimeInterval = 30.0
+        static let automationDeniedTTLSeconds: TimeInterval = 60.0
         static let maxSdefBytesPerFile = 512 * 1024
         static let maxOEmbedCacheEntries = 100
         static let oEmbedFailureTTLSeconds: TimeInterval = 60.0
         static let oEmbedTimeoutSeconds: TimeInterval = 3.0
 
         static let pollIntervalVisibleSeconds: TimeInterval = 1.5
-        static let pollToleranceVisibleSeconds: TimeInterval = 0.25
         static let pollIntervalActiveCollapsedSeconds: TimeInterval = 3.0
-        static let pollToleranceActiveCollapsedSeconds: TimeInterval = 0.5
         static let pollIntervalIdleCollapsedSeconds: TimeInterval = 15.0
-        static let pollToleranceIdleCollapsedSeconds: TimeInterval = 3.0
         static let initialProbeDelayNanoseconds: UInt64 = 1_000_000_000
 
         static let jsProbeBody = #"const sep='\x1f';const v=document.querySelector('video');const ms=(navigator.mediaSession&&navigator.mediaSession.metadata)||null;let title=(ms&&ms.title)||'';let artist=(ms&&ms.artist)||'';let album=(ms&&ms.album)||'';let art='';if(ms&&ms.artwork&&ms.artwork.length){art=ms.artwork[ms.artwork.length-1].src||'';}if(!title){const t=document.querySelector('.title.ytmusic-player-bar');if(t)title=t.textContent||'';}if(!artist){const b=document.querySelector('.byline.ytmusic-player-bar');if(b)artist=b.textContent||'';}if(!title){title=(document.title||'').replace(/\s*[-–—|]\s*YouTube Music$/i,'').trim();}if(!title)return '';const dur=(v&&isFinite(v.duration))?v.duration:0;const pos=(v&&isFinite(v.currentTime))?v.currentTime:0;const playing=(v?!v.paused:false);return [playing?'playing':'paused',title.trim(),artist.trim(),album.trim(),String(dur),String(pos),art.trim()].join(sep);"#
@@ -123,10 +121,29 @@ public final class YouTubeMusicProvider: MediaProvider {
         let tabIndex: Int
     }
 
+    private struct SdefCacheEntry: Sendable {
+        let modDate: Date?
+        let isBrowser: Bool
+        let kind: DetectedBrowserKind
+    }
+
     private struct BrowserDiscoveryResult: Sendable {
         let bundleIDs: Set<String>
-        let sdefKinds: [String: DetectedBrowserKind]
+        let sdefEntries: [String: SdefCacheEntry]
     }
+
+    private nonisolated static let trailingYTMusicRegex = try? NSRegularExpression(
+        pattern: #"\s*[-–—|]\s*YouTube\s+Music(?:\s*[-–—|].*)?$"#,
+        options: [.caseInsensitive]
+    )
+    private nonisolated static let leadingYTMusicRegex = try? NSRegularExpression(
+        pattern: #"^\s*YouTube\s+Music(?:\s*[-–—|].*)?$"#,
+        options: [.caseInsensitive]
+    )
+    private nonisolated static let windowTitlePrefixRegex = try? NSRegularExpression(
+        pattern: "^(?:\\(\\d+\\)|▶[\u{FE0E}\u{FE0F}]?|❚❚|🔊)\\s*",
+        options: []
+    )
 
     private enum OEmbedCacheEntry: Sendable {
         case success(YouTubeOEmbedMetadata)
@@ -150,12 +167,12 @@ public final class YouTubeMusicProvider: MediaProvider {
     public var onUpdate: ((MediaTrack?) -> Void)?
 
     public private(set) var isBridgeConnected: Bool = false
-    public private(set) var lastBridgeHeartbeat: Date?
-    public private(set) var detectedRunningBrowserNames: [String] = []
-    public private(set) var hasNonScriptableBrowserRunning: Bool = false
+    @Published public private(set) var lastBridgeHeartbeat: Date?
+    @Published public private(set) var detectedRunningBrowserNames: [String] = []
+    @Published public private(set) var hasNonScriptableBrowserRunning: Bool = false
     public private(set) var activeBrowserName: String? = nil
-    public private(set) var automationDeniedBrowserNames: [String] = []
-    public private(set) var jsDisabledBrowserNames: [String] = []
+    @Published public private(set) var automationDeniedBrowserNames: [String] = []
+    @Published public private(set) var jsDisabledBrowserNames: [String] = []
 
     private var bridgeEntries: [String: BridgeEntry] = [:]
     private var lastProbedTrack: MediaTrack?
@@ -164,7 +181,9 @@ public final class YouTubeMusicProvider: MediaProvider {
     private var stickyProbedTitleKey: String? = nil
     private var activeTrackFromBridge: Bool = false
     private var automationDeniedBrowsers: [String: String] = [:]
+    private var automationDeniedAtByBundleID: [String: Date] = [:]
     private var jsDisabledBrowsers: [String: String] = [:]
+    private var observedYTMusicBrowserBundleIDs: Set<String> = []
 
     private var hasPlayingBridgeTrack: Bool {
         let now = Date()
@@ -175,38 +194,50 @@ public final class YouTubeMusicProvider: MediaProvider {
     }
 
     private var pendingCommands: [String] = []
-    private nonisolated(unsafe) var commandWaiter: (id: UUID, continuation: CheckedContinuation<[String], Never>)?
-    private var commandWaiterTimeoutTask: Task<Void, Never>?
-    private var heartbeatWatchdogTask: Task<Void, Never>?
-    private var initialRefreshTask: Task<Void, Never>?
-    private nonisolated(unsafe) var fallbackPollTimer: Timer?
+    private nonisolated(unsafe) var commandWaiters: [UUID: CheckedContinuation<[String], Never>] = [:]
+    private nonisolated(unsafe) var commandWaiterOrder: [UUID] = []
+    private nonisolated(unsafe) var commandWaiterTimeoutTasks: [UUID: Task<Void, Never>] = [:]
+    private nonisolated(unsafe) var heartbeatWatchdogTask: Task<Void, Never>?
+    private nonisolated(unsafe) var initialRefreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var activeRefreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var fallbackPollTask: Task<Void, Never>?
     private var currentPollInterval: TimeInterval?
-    private var artworkTask: Task<Void, Never>?
+    private nonisolated(unsafe) var artworkTask: Task<Void, Never>?
+    private var inFlightArtworkURL: URL?
+    private var refreshGeneration: UInt64 = 0
     private var isObserving = false
     private var isRefreshing = false
     private var isMediaTabVisible = false
 
     private var cachedInstalledBrowserBundleIDs: Set<String> = Constants.allKnownBrowserBundleIDs
     private var lastBrowserDiscoveryAt: Date?
-    private var sdefKindCache: [String: DetectedBrowserKind] = [:]
+    private var sdefScanCache: [String: SdefCacheEntry] = [:]
     private var jsUnsupportedBundleIDs: [String: Date] = [:]
     private var oEmbedCache: [String: OEmbedCacheEntry] = [:]
     private var oEmbedOrder: [String] = []
     private var cachedTabTarget: CachedTabTarget? = nil
     private var fastPollTickCount: Int = 0
-    private var postCommandRefreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var postCommandRefreshTask: Task<Void, Never>?
 
     public init() {}
 
     deinit {
         heartbeatWatchdogTask?.cancel()
         initialRefreshTask?.cancel()
+        activeRefreshTask?.cancel()
         postCommandRefreshTask?.cancel()
-        fallbackPollTimer?.invalidate()
+        fallbackPollTask?.cancel()
         artworkTask?.cancel()
-        commandWaiterTimeoutTask?.cancel()
-        commandWaiter?.continuation.resume(returning: [])
-        commandWaiter = nil
+        for task in commandWaiterTimeoutTasks.values {
+            task.cancel()
+        }
+        commandWaiterTimeoutTasks.removeAll()
+        let waiters = commandWaiters.values
+        commandWaiters.removeAll()
+        commandWaiterOrder.removeAll()
+        for continuation in waiters {
+            continuation.resume(returning: [])
+        }
     }
 
     // MARK: - Pure Testable Helpers
@@ -257,8 +288,7 @@ public final class YouTubeMusicProvider: MediaProvider {
         guard lowered.contains("youtube music") else { return nil }
         guard lowered != "youtube music" else { return nil }
 
-        let pattern = #"\s*[-–—|]\s*YouTube\s+Music(?:\s*[-–—|].*)?$"#
-        if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+        if let regex = Self.trailingYTMusicRegex {
             let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
             let stripped = regex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -272,8 +302,7 @@ public final class YouTubeMusicProvider: MediaProvider {
         }
 
         // Handle titles that start directly with "YouTube Music - <Browser>".
-        let leadingPattern = #"^\s*YouTube\s+Music(?:\s*[-–—|].*)?$"#
-        if let leadingRegex = try? NSRegularExpression(pattern: leadingPattern, options: [.caseInsensitive]) {
+        if let leadingRegex = Self.leadingYTMusicRegex {
             let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
             if leadingRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
                 return nil
@@ -364,8 +393,7 @@ public final class YouTubeMusicProvider: MediaProvider {
 
     private nonisolated static func stripWindowTitlePrefixes(_ value: String) -> String {
         var current = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefixPattern = "^(?:\\(\\d+\\)|▶[\u{FE0E}\u{FE0F}]?|❚❚|🔊)\\s*"
-        guard let regex = try? NSRegularExpression(pattern: prefixPattern, options: []) else {
+        guard let regex = Self.windowTitlePrefixRegex else {
             return current
         }
 
@@ -503,24 +531,26 @@ public final class YouTubeMusicProvider: MediaProvider {
     }
 
     public func stopObserving() {
-        resumePendingCommandWaiter(with: [])
+        resumeAllCommandWaiters(with: [])
 
         guard isObserving else { return }
         isObserving = false
+        refreshGeneration &+= 1
 
         heartbeatWatchdogTask?.cancel()
         heartbeatWatchdogTask = nil
         initialRefreshTask?.cancel()
         initialRefreshTask = nil
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
         postCommandRefreshTask?.cancel()
         postCommandRefreshTask = nil
         cachedTabTarget = nil
         fastPollTickCount = 0
-        fallbackPollTimer?.invalidate()
-        fallbackPollTimer = nil
+        fallbackPollTask?.cancel()
+        fallbackPollTask = nil
         currentPollInterval = nil
-        artworkTask?.cancel()
-        artworkTask = nil
+        cancelArtworkFetch()
     }
 
     public func setActiveDisplayMode(isMediaTabVisible: Bool) {
@@ -531,8 +561,10 @@ public final class YouTubeMusicProvider: MediaProvider {
         }
         updateFallbackPollingTimer()
         if isMediaTabVisible && !hasPlayingBridgeTrack {
-            Task { @MainActor [weak self] in
-                await self?.refresh()
+            activeRefreshTask?.cancel()
+            activeRefreshTask = Task { @MainActor [weak self] in
+                guard let self = self, self.isObserving, !Task.isCancelled else { return }
+                await self.refresh()
             }
         }
     }
@@ -540,7 +572,9 @@ public final class YouTubeMusicProvider: MediaProvider {
     // MARK: - Probing
 
     public func refresh() async {
-        guard !isRefreshing else { return }
+        guard isObserving, !isRefreshing else { return }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         isRefreshing = true
         defer {
             isRefreshing = false
@@ -559,23 +593,29 @@ public final class YouTubeMusicProvider: MediaProvider {
         if let target = cachedTabTarget, fastPollTickCount < 3, !hasPlayingBridgeTrack {
             fastPollTickCount += 1
             let targetBundleLower = target.bundleID.lowercased()
-            if let runningApp = NSWorkspace.shared.runningApplications.first(where: {
+            if !shouldProbeAutomation(for: target.bundleID) {
+                cachedTabTarget = nil
+            } else if let runningApp = NSWorkspace.shared.runningApplications.first(where: {
                 !$0.isTerminated && $0.bundleIdentifier?.lowercased() == targetBundleLower
             }) {
                 let isTargetFrontmost = (runningApp.processIdentifier == NSWorkspace.shared.frontmostApplication?.processIdentifier)
                 if let fastTrack = await probeCachedTabFast(target) {
+                    guard isObserving, generation == refreshGeneration else { return }
                     if hasPlayingBridgeTrack {
                         reconcileActiveTrack()
                         return
                     }
+                    observedYTMusicBrowserBundleIDs.insert(targetBundleLower)
                     let matchesActiveTrack = (currentTrack?.source == .youtubeMusic) && (currentTrack?.title == fastTrack.title)
-                    if fastTrack.isPlaying || (isMediaTabVisible && matchesActiveTrack) {
+                    if fastTrack.isPlaying || matchesActiveTrack {
                         lastProbedTrack = fastTrack
                         lastProbedIsFrontmost = isTargetFrontmost
                         lastProbedBrowserName = target.appName
                         reconcileActiveTrack()
                         return
                     }
+                } else {
+                    guard isObserving, generation == refreshGeneration else { return }
                 }
             } else {
                 cachedTabTarget = nil
@@ -590,12 +630,14 @@ public final class YouTubeMusicProvider: MediaProvider {
         }
 
         await refreshInstalledBrowsersIfNeeded()
+        guard isObserving, generation == refreshGeneration else { return }
         if hasPlayingBridgeTrack {
             reconcileActiveTrack()
             return
         }
 
         var runningBrowsers = await discoverRunningBrowsers()
+        guard isObserving, generation == refreshGeneration else { return }
         if hasPlayingBridgeTrack {
             reconcileActiveTrack()
             return
@@ -629,14 +671,18 @@ public final class YouTubeMusicProvider: MediaProvider {
             runningBrowsers.insert(frontmost, at: 0)
         }
 
-        // Capture a single off-main-actor window-title snapshot (CGWindow + already-trusted AX for ALL running browsers).
+        // Capture window titles lazily only when a non-scriptable browser is checked or JS probing misses.
         let allBrowserPIDs = runningBrowsers.map(\.pid)
-        let windowTitlesByPID = await Task.detached(priority: .utility) {
-            Self.captureYouTubeMusicWindowTitles(browserPIDs: allBrowserPIDs)
-        }.value
-        if hasPlayingBridgeTrack {
-            reconcileActiveTrack()
-            return
+        var lazyWindowTitlesByPID: [pid_t: [String]]? = nil
+        func ensureWindowTitles() async -> [pid_t: [String]] {
+            if let existing = lazyWindowTitlesByPID {
+                return existing
+            }
+            let captured = await Task.detached(priority: .utility) {
+                Self.captureYouTubeMusicWindowTitles(browserPIDs: allBrowserPIDs)
+            }.value
+            lazyWindowTitlesByPID = captured
+            return captured
         }
 
         var playingRichMatch: (browserName: String, track: MediaTrack, isFrontmost: Bool, target: CachedTabTarget?)?
@@ -647,7 +693,29 @@ public final class YouTubeMusicProvider: MediaProvider {
 
         for browser in runningBrowsers {
             let isFrontmost = (frontmostPID != nil && browser.pid == frontmostPID)
-            if let probed = await probeBrowser(browser, windowTitlesByPID: windowTitlesByPID) {
+            let probed: (track: MediaTrack, target: CachedTabTarget?)?
+            switch browser.kind {
+            case .chromium, .safari:
+                if shouldProbeAutomation(for: browser.bundleID),
+                   let combined = await queryBrowserCombined(browser) {
+                    guard isObserving, generation == refreshGeneration else { return }
+                    probed = combined
+                } else {
+                    guard isObserving, generation == refreshGeneration else { return }
+                    let windowTitles = await ensureWindowTitles()
+                    guard isObserving, generation == refreshGeneration else { return }
+                    probed = queryBrowserTier3WindowTitle(browser, windowTitlesByPID: windowTitles)
+                        .map { ($0, nil) }
+                }
+            case .other:
+                let windowTitles = await ensureWindowTitles()
+                guard isObserving, generation == refreshGeneration else { return }
+                probed = queryBrowserTier3WindowTitle(browser, windowTitlesByPID: windowTitles)
+                    .map { ($0, nil) }
+            }
+
+            if let probed = probed {
+                observedYTMusicBrowserBundleIDs.insert(browser.bundleID.lowercased())
                 if hasPlayingBridgeTrack {
                     reconcileActiveTrack()
                     return
@@ -688,11 +756,14 @@ public final class YouTubeMusicProvider: MediaProvider {
         }
 
         // macOS 12–15.3 strictly in-process MediaRemote fallback (returns nil immediately on macOS 15.4+).
+        // Only consider browsers where a music.youtube.com tab/window has actually been observed
+        // so unrelated Netflix/Twitch/regular YouTube playback cannot hijack the notch.
         let allowedBrowserIDs = Set(runningBrowsers.map { $0.bundleID.lowercased() })
+            .intersection(observedYTMusicBrowserBundleIDs)
         let mediaRemoteMatch: (browserName: String?, track: MediaTrack, isFrontmost: Bool)?
-        if let mrSnapshot = await Task.detached(priority: .utility, operation: {
-            MediaRemoteBridge.fetchNowPlaying(allowedBrowserBundleIDs: allowedBrowserIDs)
-        }).value {
+        if !allowedBrowserIDs.isEmpty,
+           let mrSnapshot = await MediaRemoteBridge.fetchNowPlaying(allowedBrowserBundleIDs: allowedBrowserIDs) {
+            guard isObserving, generation == refreshGeneration else { return }
             let matchedBrowser = runningBrowsers.first(where: {
                 $0.bundleID.lowercased() == mrSnapshot.bundleID
             })
@@ -711,6 +782,7 @@ public final class YouTubeMusicProvider: MediaProvider {
             let isFrontmost = matchedBrowser.map { frontmostPID != nil && $0.pid == frontmostPID } ?? false
             mediaRemoteMatch = (matchedBrowser?.appName, mrTrack, isFrontmost)
         } else {
+            guard isObserving, generation == refreshGeneration else { return }
             mediaRemoteMatch = nil
         }
 
@@ -816,11 +888,12 @@ public final class YouTubeMusicProvider: MediaProvider {
         }
 
         let preferredName = lastProbedBrowserName ?? activeBrowserName
+        let previousIsPlaying = currentTrack?.isPlaying
 
         // Fast path: try the cached YouTube Music tab directly without browser discovery scans.
         if let target = cachedTabTarget,
            (target.kind == .chromium || target.kind == .safari),
-           automationDeniedBrowsers[target.bundleID.lowercased()] == nil,
+           shouldProbeAutomation(for: target.bundleID),
            shouldTryJS(for: target.bundleID) {
             let targetBundleLower = target.bundleID.lowercased()
             if let runningApp = NSWorkspace.shared.runningApplications.first(where: {
@@ -844,6 +917,7 @@ public final class YouTubeMusicProvider: MediaProvider {
                     handlePostCommandSync(
                         command: command,
                         updatedTrack: updatedTrack,
+                        previousIsPlaying: previousIsPlaying,
                         browserAppName: cachedBrowser.appName,
                         bundleID: cachedBrowser.bundleID
                     )
@@ -879,7 +953,7 @@ public final class YouTubeMusicProvider: MediaProvider {
         // so we never waste time spawning osascript before reaching Safari or HID media keys.
         for browser in runningBrowsers
             where (browser.kind == .chromium || browser.kind == .safari)
-            && automationDeniedBrowsers[browser.bundleID.lowercased()] == nil
+            && shouldProbeAutomation(for: browser.bundleID)
             && shouldTryJS(for: browser.bundleID) {
             let (executed, updatedTrack) = await executeBrowserJavaScript(
                 command,
@@ -892,6 +966,7 @@ public final class YouTubeMusicProvider: MediaProvider {
                 handlePostCommandSync(
                     command: command,
                     updatedTrack: updatedTrack,
+                    previousIsPlaying: previousIsPlaying,
                     browserAppName: browser.appName,
                     bundleID: browser.bundleID
                 )
@@ -910,7 +985,9 @@ public final class YouTubeMusicProvider: MediaProvider {
     public func ingestBridgePayload(_ payload: YTMusicBridgePayload) -> [String] {
         let now = Date()
         pruneExpiredBridgeEntries(now: now)
-        lastBridgeHeartbeat = now
+        if lastBridgeHeartbeat != now {
+            lastBridgeHeartbeat = now
+        }
 
         let key = Self.normalizedBridgeKey(for: payload)
         let title = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -987,7 +1064,7 @@ public final class YouTubeMusicProvider: MediaProvider {
         isBridgeConnected = !bridgeEntries.isEmpty
         if !isBridgeConnected {
             pendingCommands.removeAll()
-            resumePendingCommandWaiter(with: [])
+            resumeAllCommandWaiters(with: [])
         }
     }
 
@@ -1035,8 +1112,7 @@ public final class YouTubeMusicProvider: MediaProvider {
         }
 
         guard let winner = winner else {
-            artworkTask?.cancel()
-            artworkTask = nil
+            cancelArtworkFetch()
             isAvailable = isBridgeConnected
             if currentTrack != nil {
                 currentTrack = nil
@@ -1047,22 +1123,15 @@ public final class YouTubeMusicProvider: MediaProvider {
         }
 
         let resolvedTrack: MediaTrack
-        if let artworkURL = winner.artworkURL,
-           winner.artworkData == nil,
-           currentTrack?.artworkURL == artworkURL,
-           let existingArtwork = currentTrack?.artworkData {
-            resolvedTrack = MediaTrack(
-                title: winner.title,
-                artist: winner.artist,
-                album: winner.album,
-                artworkData: existingArtwork,
-                artworkURL: artworkURL,
-                duration: winner.duration,
-                position: winner.position,
-                isPlaying: winner.isPlaying,
-                source: winner.source,
-                updatedAt: winner.updatedAt
-            )
+        if let artworkURL = winner.artworkURL, winner.artworkData == nil {
+            if currentTrack?.artworkURL == artworkURL,
+               let existingArtwork = currentTrack?.artworkData {
+                resolvedTrack = winner.updating(artworkData: existingArtwork)
+            } else if let cachedArtwork = MediaArtworkCache.shared.cachedDataSync(for: artworkURL) {
+                resolvedTrack = winner.updating(artworkData: cachedArtwork)
+            } else {
+                resolvedTrack = winner
+            }
         } else {
             resolvedTrack = winner
         }
@@ -1114,17 +1183,15 @@ public final class YouTubeMusicProvider: MediaProvider {
                     return
                 }
 
-                // Resume any older waiter safely so no continuation ever leaks or double-resumes.
-                resumePendingCommandWaiter(with: [])
-
-                commandWaiter = (id: waiterID, continuation: continuation)
-                commandWaiterTimeoutTask?.cancel()
-                commandWaiterTimeoutTask = Task { @MainActor [weak self] in
+                commandWaiters[waiterID] = continuation
+                commandWaiterOrder.append(waiterID)
+                let timeoutTask = Task { @MainActor [weak self] in
                     let nanos = UInt64(clampedTimeout * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: nanos)
                     guard !Task.isCancelled, let self = self else { return }
                     self.resolveCommandWaiterIfMatching(id: waiterID, commands: [])
                 }
+                commandWaiterTimeoutTasks[waiterID] = timeoutTask
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -1134,19 +1201,41 @@ public final class YouTubeMusicProvider: MediaProvider {
     }
 
     private func resolveCommandWaiterIfMatching(id: UUID, commands: [String]) {
-        guard let waiter = commandWaiter, waiter.id == id else { return }
-        commandWaiter = nil
-        commandWaiterTimeoutTask?.cancel()
-        commandWaiterTimeoutTask = nil
-        waiter.continuation.resume(returning: commands)
+        guard let continuation = commandWaiters.removeValue(forKey: id) else { return }
+        if let idx = commandWaiterOrder.firstIndex(of: id) {
+            commandWaiterOrder.remove(at: idx)
+        }
+        commandWaiterTimeoutTasks.removeValue(forKey: id)?.cancel()
+        continuation.resume(returning: commands)
     }
 
-    private func resumePendingCommandWaiter(with commands: [String]) {
-        guard let waiter = commandWaiter else { return }
-        commandWaiter = nil
-        commandWaiterTimeoutTask?.cancel()
-        commandWaiterTimeoutTask = nil
-        waiter.continuation.resume(returning: commands)
+    private func deliverCommandsToNextWaiter(_ commands: [String]) -> Bool {
+        while !commandWaiterOrder.isEmpty {
+            let nextID = commandWaiterOrder.removeFirst()
+            if let continuation = commandWaiters.removeValue(forKey: nextID) {
+                commandWaiterTimeoutTasks.removeValue(forKey: nextID)?.cancel()
+                continuation.resume(returning: commands)
+                return true
+            }
+        }
+        return false
+    }
+
+    private func resumeAllCommandWaiters(with commands: [String]) {
+        for task in commandWaiterTimeoutTasks.values {
+            task.cancel()
+        }
+        commandWaiterTimeoutTasks.removeAll()
+        let continuations = commandWaiterOrder.compactMap { commandWaiters.removeValue(forKey: $0) }
+        let remaining = Array(commandWaiters.values)
+        commandWaiters.removeAll()
+        commandWaiterOrder.removeAll()
+        for continuation in continuations {
+            continuation.resume(returning: commands)
+        }
+        for continuation in remaining {
+            continuation.resume(returning: commands)
+        }
     }
 
     private func enqueueBridgeCommand(_ command: MediaCommand) {
@@ -1170,10 +1259,12 @@ public final class YouTubeMusicProvider: MediaProvider {
         if pendingCommands.count > Constants.maxPendingCommands {
             pendingCommands.removeFirst(pendingCommands.count - Constants.maxPendingCommands)
         }
-        if commandWaiter != nil {
+        if !commandWaiters.isEmpty {
             let drained = pendingCommands
             pendingCommands.removeAll()
-            resumePendingCommandWaiter(with: drained)
+            if !deliverCommandsToNextWaiter(drained) {
+                pendingCommands = drained
+            }
         }
     }
 
@@ -1206,6 +1297,7 @@ public final class YouTubeMusicProvider: MediaProvider {
     private func handlePostCommandSync(
         command: MediaCommand,
         updatedTrack: MediaTrack?,
+        previousIsPlaying: Bool?,
         browserAppName: String,
         bundleID: String
     ) {
@@ -1216,6 +1308,16 @@ public final class YouTubeMusicProvider: MediaProvider {
             lastProbedBrowserName = browserAppName
             lastProbedIsFrontmost = (frontmostLower == bundleLower)
             reconcileActiveTrack()
+
+            // Async Polymer/video toggles may not flip video.paused synchronously inside the JS click handler.
+            switch command {
+            case .playPause, .play, .pause:
+                if let previousIsPlaying = previousIsPlaying, updatedTrack.isPlaying == previousIsPlaying {
+                    schedulePostCommandRefresh(for: command)
+                }
+            case .next, .previous, .seek:
+                break
+            }
             return
         }
         schedulePostCommandRefresh(for: command)
@@ -1229,16 +1331,16 @@ public final class YouTubeMusicProvider: MediaProvider {
             switch command {
             case .next, .previous:
                 try? await Task.sleep(nanoseconds: 280_000_000)
-                guard !Task.isCancelled, let self = self else { return }
+                guard !Task.isCancelled, let self = self, self.isObserving else { return }
                 await self.runTargetedPostCommandProbe()
                 if self.currentTrack?.title == previousTitle {
                     try? await Task.sleep(nanoseconds: 470_000_000)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.isObserving else { return }
                     await self.runTargetedPostCommandProbe()
                 }
             case .playPause, .play, .pause, .seek:
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled, let self = self else { return }
+                guard !Task.isCancelled, let self = self, self.isObserving else { return }
                 await self.runTargetedPostCommandProbe()
             }
             if !Task.isCancelled {
@@ -1248,20 +1350,23 @@ public final class YouTubeMusicProvider: MediaProvider {
     }
 
     private func runTargetedPostCommandProbe() async {
-        guard !hasPlayingBridgeTrack else { return }
-        if let target = cachedTabTarget {
+        guard isObserving, !hasPlayingBridgeTrack else { return }
+        let generation = refreshGeneration
+        if let target = cachedTabTarget, shouldProbeAutomation(for: target.bundleID) {
             let targetBundleLower = target.bundleID.lowercased()
             if let runningApp = NSWorkspace.shared.runningApplications.first(where: {
                 !$0.isTerminated && $0.bundleIdentifier?.lowercased() == targetBundleLower
             }) {
                 let isTargetFrontmost = (runningApp.processIdentifier == NSWorkspace.shared.frontmostApplication?.processIdentifier)
                 if let track = await probeCachedTabFast(target, qualityOfService: .userInitiated) {
+                    guard isObserving, generation == refreshGeneration else { return }
                     lastProbedTrack = track
                     lastProbedBrowserName = target.appName
                     lastProbedIsFrontmost = isTargetFrontmost
                     reconcileActiveTrack()
                     return
                 }
+                guard isObserving, generation == refreshGeneration else { return }
             } else {
                 cachedTabTarget = nil
             }
@@ -1269,47 +1374,68 @@ public final class YouTubeMusicProvider: MediaProvider {
         await refresh()
     }
 
-    private func desiredFallbackPollSchedule() -> (interval: TimeInterval, tolerance: TimeInterval)? {
+    private func desiredFallbackPollInterval() -> TimeInterval? {
         guard isObserving, !hasPlayingBridgeTrack else { return nil }
+        if isBridgeConnected {
+            return Constants.pollIntervalIdleCollapsedSeconds
+        }
         if isMediaTabVisible {
-            return (Constants.pollIntervalVisibleSeconds, Constants.pollToleranceVisibleSeconds)
+            return Constants.pollIntervalVisibleSeconds
         }
         if currentTrack != nil || activeBrowserName != nil {
-            return (Constants.pollIntervalActiveCollapsedSeconds, Constants.pollToleranceActiveCollapsedSeconds)
+            return Constants.pollIntervalActiveCollapsedSeconds
         }
-        return (Constants.pollIntervalIdleCollapsedSeconds, Constants.pollToleranceIdleCollapsedSeconds)
+        return Constants.pollIntervalIdleCollapsedSeconds
     }
 
     private func updateFallbackPollingTimer() {
-        guard let desired = desiredFallbackPollSchedule() else {
-            fallbackPollTimer?.invalidate()
-            fallbackPollTimer = nil
+        guard let desiredInterval = desiredFallbackPollInterval() else {
+            fallbackPollTask?.cancel()
+            fallbackPollTask = nil
             currentPollInterval = nil
             return
         }
 
-        if currentPollInterval == desired.interval, fallbackPollTimer != nil {
+        if currentPollInterval == desiredInterval, fallbackPollTask != nil {
             return
         }
 
-        fallbackPollTimer?.invalidate()
-        currentPollInterval = desired.interval
-        let timer = Timer.scheduledTimer(withTimeInterval: desired.interval, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
+        fallbackPollTask?.cancel()
+        currentPollInterval = desiredInterval
+        let intervalNanos = UInt64(desiredInterval * 1_000_000_000)
+        fallbackPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNanos)
+                guard !Task.isCancelled, let self = self, self.isObserving else { break }
                 self.checkBridgeTimeout()
                 if !self.hasPlayingBridgeTrack {
                     await self.refresh()
                 }
             }
         }
-        timer.tolerance = desired.tolerance
-        fallbackPollTimer = timer
+    }
+
+    private func cancelArtworkFetch() {
+        artworkTask?.cancel()
+        artworkTask = nil
+        inFlightArtworkURL = nil
     }
 
     private func fetchArtworkAsync(for url: URL) {
-        artworkTask?.cancel()
+        if inFlightArtworkURL == url, artworkTask != nil {
+            return
+        }
+        cancelArtworkFetch()
+        inFlightArtworkURL = url
+
         artworkTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.inFlightArtworkURL == url {
+                    self?.inFlightArtworkURL = nil
+                    self?.artworkTask = nil
+                }
+            }
+
             let data = await MediaArtworkCache.shared.fetchData(from: url)
             guard !Task.isCancelled,
                   let self = self,
@@ -1319,52 +1445,19 @@ public final class YouTubeMusicProvider: MediaProvider {
 
             // Persist fetched artwork onto matching bridge entries so heartbeats reuse it.
             for (key, entry) in self.bridgeEntries where entry.track.artworkURL == url && entry.track.artworkData == nil {
-                let updatedTrack = MediaTrack(
-                    title: entry.track.title,
-                    artist: entry.track.artist,
-                    album: entry.track.album,
-                    artworkData: data,
-                    artworkURL: entry.track.artworkURL,
-                    duration: entry.track.duration,
-                    position: entry.track.position,
-                    isPlaying: entry.track.isPlaying,
-                    source: entry.track.source,
-                    updatedAt: entry.track.updatedAt
-                )
+                let updatedTrack = entry.track.updating(artworkData: data)
                 self.bridgeEntries[key] = BridgeEntry(key: key, track: updatedTrack, updatedAt: entry.updatedAt)
             }
 
             if let probed = self.lastProbedTrack, probed.artworkURL == url, probed.artworkData == nil {
-                self.lastProbedTrack = MediaTrack(
-                    title: probed.title,
-                    artist: probed.artist,
-                    album: probed.album,
-                    artworkData: data,
-                    artworkURL: probed.artworkURL,
-                    duration: probed.duration,
-                    position: probed.position,
-                    isPlaying: probed.isPlaying,
-                    source: probed.source,
-                    updatedAt: probed.updatedAt
-                )
+                self.lastProbedTrack = probed.updating(artworkData: data)
             }
 
             guard let track = self.currentTrack, track.artworkURL == url else {
                 return
             }
 
-            let updated = MediaTrack(
-                title: track.title,
-                artist: track.artist,
-                album: track.album,
-                artworkData: data,
-                artworkURL: track.artworkURL,
-                duration: track.duration,
-                position: track.position,
-                isPlaying: track.isPlaying,
-                source: track.source,
-                updatedAt: track.updatedAt
-            )
+            let updated = track.updating(artworkData: data)
             self.currentTrack = updated
             self.onUpdate?(updated)
         }
@@ -1381,9 +1474,10 @@ public final class YouTubeMusicProvider: MediaProvider {
         lastBrowserDiscoveryAt = now
 
         let knownIDs = Constants.allKnownBrowserBundleIDs
+        let existingCache = sdefScanCache
         let discovered = await Task.detached(priority: .utility) { () -> BrowserDiscoveryResult in
             var ids = knownIDs
-            var sdefKinds: [String: DetectedBrowserKind] = [:]
+            var sdefEntries = existingCache
             if let httpsURL = URL(string: "https://") {
                 let appURLs = NSWorkspace.shared.urlsForApplications(toOpen: httpsURL)
                 for appURL in appURLs {
@@ -1400,33 +1494,42 @@ public final class YouTubeMusicProvider: MediaProvider {
                         continue
                     }
 
+                    let modDate = (try? appURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                    if let cached = sdefEntries[appURL.path], cached.modDate == modDate {
+                        if cached.isBrowser {
+                            ids.insert(bundleID)
+                        }
+                        continue
+                    }
+
                     // Strict browser-only check: only keep unknown apps whose .sdef
                     // declares both "tab" and "url" (excludes Slack, VS Code, Zoom, Teams, etc.).
                     guard let sdef = Self.readSdefContent(in: appURL) else {
+                        sdefEntries[appURL.path] = SdefCacheEntry(modDate: modDate, isBrowser: false, kind: .other)
                         continue
                     }
                     let lowered = sdef.lowercased()
                     guard lowered.contains("tab"), lowered.contains("url") else {
+                        sdefEntries[appURL.path] = SdefCacheEntry(modDate: modDate, isBrowser: false, kind: .other)
                         continue
                     }
 
                     ids.insert(bundleID)
                     let appName = (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
                         ?? appURL.deletingPathExtension().lastPathComponent
-                    sdefKinds[appURL.path] = Self.classifyBrowser(
+                    let kind = Self.classifyBrowser(
                         bundleIdentifier: bundleID,
                         appName: appName,
                         sdefContent: sdef
                     )
+                    sdefEntries[appURL.path] = SdefCacheEntry(modDate: modDate, isBrowser: true, kind: kind)
                 }
             }
-            return BrowserDiscoveryResult(bundleIDs: ids, sdefKinds: sdefKinds)
+            return BrowserDiscoveryResult(bundleIDs: ids, sdefEntries: sdefEntries)
         }.value
 
         cachedInstalledBrowserBundleIDs = discovered.bundleIDs
-        for (path, kind) in discovered.sdefKinds {
-            sdefKindCache[path] = kind
-        }
+        sdefScanCache = discovered.sdefEntries
     }
 
     private func hasAnyKnownOrCachedBrowserRunning() -> Bool {
@@ -1489,27 +1592,31 @@ public final class YouTubeMusicProvider: MediaProvider {
             if initialKind == .other,
                !Constants.knownOtherBrowserBundleIDs.contains(lowerBundleID),
                let url = bundleURL,
-               sdefKindCache[url.path] == nil {
+               sdefScanCache[url.path] == nil {
                 uncachedForSdef.append((path: url.path, bundleID: rawBundleID, appName: resolvedName, bundleURL: url))
             }
         }
 
         if !uncachedForSdef.isEmpty {
-            let inspected = await Task.detached(priority: .utility) { [uncachedForSdef] () -> [String: DetectedBrowserKind] in
-                var results: [String: DetectedBrowserKind] = [:]
+            let inspected = await Task.detached(priority: .utility) { [uncachedForSdef] () -> [String: SdefCacheEntry] in
+                var results: [String: SdefCacheEntry] = [:]
                 for entry in uncachedForSdef {
+                    let modDate = (try? entry.bundleURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                     let sdefContent = Self.readSdefContent(in: entry.bundleURL)
-                    results[entry.path] = Self.classifyBrowser(
+                    let kind = Self.classifyBrowser(
                         bundleIdentifier: entry.bundleID,
                         appName: entry.appName,
                         sdefContent: sdefContent
                     )
+                    let lowered = sdefContent?.lowercased() ?? ""
+                    let isBrowser = lowered.contains("tab") && lowered.contains("url")
+                    results[entry.path] = SdefCacheEntry(modDate: modDate, isBrowser: isBrowser, kind: kind)
                 }
                 return results
             }.value
 
-            for (path, kind) in inspected {
-                sdefKindCache[path] = kind
+            for (path, entry) in inspected {
+                sdefScanCache[path] = entry
             }
         }
 
@@ -1519,8 +1626,8 @@ public final class YouTubeMusicProvider: MediaProvider {
             let finalKind: DetectedBrowserKind
             if knownKind != .other || Constants.knownOtherBrowserBundleIDs.contains(lowerID) {
                 finalKind = knownKind
-            } else if let path = candidate.bundleURL?.path, let cached = sdefKindCache[path] {
-                finalKind = cached
+            } else if let path = candidate.bundleURL?.path, let cached = sdefScanCache[path] {
+                finalKind = cached.kind
             } else {
                 finalKind = .other
             }
@@ -1533,7 +1640,10 @@ public final class YouTubeMusicProvider: MediaProvider {
                 bundleURL: candidate.bundleURL
             )
         }
-        hasNonScriptableBrowserRunning = resolved.contains { $0.kind == .other }
+        let hasNonScriptable = resolved.contains { $0.kind == .other }
+        if hasNonScriptableBrowserRunning != hasNonScriptable {
+            hasNonScriptableBrowserRunning = hasNonScriptable
+        }
         return resolved
     }
 
@@ -1552,12 +1662,20 @@ public final class YouTubeMusicProvider: MediaProvider {
         setAutomationDenied(denied, bundleID: browser.bundleID, appName: browser.appName)
     }
 
+    private func shouldProbeAutomation(for bundleID: String) -> Bool {
+        let key = bundleID.lowercased()
+        guard let deniedAt = automationDeniedAtByBundleID[key] else { return true }
+        return Date().timeIntervalSince(deniedAt) >= Constants.automationDeniedTTLSeconds
+    }
+
     private func setAutomationDenied(_ denied: Bool, bundleID: String, appName: String) {
         let key = bundleID.lowercased()
         if denied {
             automationDeniedBrowsers[key] = appName
+            automationDeniedAtByBundleID[key] = Date()
         } else {
             automationDeniedBrowsers.removeValue(forKey: key)
+            automationDeniedAtByBundleID.removeValue(forKey: key)
         }
         syncBrowserDiagnosticNames()
     }
@@ -1610,11 +1728,15 @@ public final class YouTubeMusicProvider: MediaProvider {
                 names.append(browser.appName)
             }
         }
-        detectedRunningBrowserNames = names
+        if detectedRunningBrowserNames != names {
+            detectedRunningBrowserNames = names
+        }
 
         automationDeniedBrowsers = automationDeniedBrowsers.filter { runningBundleIDs.contains($0.key) }
+        automationDeniedAtByBundleID = automationDeniedAtByBundleID.filter { runningBundleIDs.contains($0.key) }
         jsDisabledBrowsers = jsDisabledBrowsers.filter { runningBundleIDs.contains($0.key) }
         jsUnsupportedBundleIDs = jsUnsupportedBundleIDs.filter { runningBundleIDs.contains($0.key) }
+        observedYTMusicBrowserBundleIDs = observedYTMusicBrowserBundleIDs.filter { runningBundleIDs.contains($0) }
         syncBrowserDiagnosticNames()
     }
 
@@ -1655,26 +1777,6 @@ public final class YouTubeMusicProvider: MediaProvider {
             return true
         }
         return false
-    }
-
-    private func probeBrowser(
-        _ browser: RunningBrowser,
-        windowTitlesByPID: [pid_t: [String]]
-    ) async -> (track: MediaTrack, target: CachedTabTarget?)? {
-        switch browser.kind {
-        case .chromium, .safari:
-            // Combined Tier 1 (JS) + Tier 2 (tab title) in a single AppleScript pass.
-            if let combined = await queryBrowserCombined(browser) {
-                return combined
-            }
-            // Tier 3: Precomputed on-screen window title snapshot.
-            return queryBrowserTier3WindowTitle(browser, windowTitlesByPID: windowTitlesByPID)
-                .map { ($0, nil) }
-        case .other:
-            // Tier 3: On-screen window title for non-AppleScript-JS browsers (Firefox, Zen, LibreWolf, Floorp, DuckDuckGo).
-            return queryBrowserTier3WindowTitle(browser, windowTitlesByPID: windowTitlesByPID)
-                .map { ($0, nil) }
-        }
     }
 
     private func probeCachedTabFast(
@@ -1900,10 +2002,8 @@ public final class YouTubeMusicProvider: MediaProvider {
         tell application id "\(escapedBundleID)"
             if it is not running then return ""
             set allURLs to {}
-            set allTitles to {}
             try
                 set allURLs to URL of every tab of every window
-                set allTitles to \(titleProperty) of every tab of every window
             on error errMsg number errNum
                 if errNum is -1743 then error errMsg number errNum
                 return ""
@@ -1911,10 +2011,6 @@ public final class YouTubeMusicProvider: MediaProvider {
             repeat with wi from 1 to count of allURLs
                 try
                     set winURLs to item wi of allURLs
-                    set winTitles to {}
-                    try
-                        if wi <= (count of allTitles) then set winTitles to item wi of allTitles
-                    end try
                     repeat with ti from 1 to count of winURLs
                         try
                             set rawURL to item ti of winURLs
@@ -1922,12 +2018,6 @@ public final class YouTubeMusicProvider: MediaProvider {
                                 set tabURL to (rawURL as string)
                                 if tabURL contains "music.youtube.com" then
                                     set fallbackTitle to ""
-                                    try
-                                        if ti <= (count of winTitles) then
-                                            set rawTitle to item ti of winTitles
-                                            if rawTitle is not missing value then set fallbackTitle to (rawTitle as string)
-                                        end if
-                                    end try
                                     set t to tab ti of window wi
         \(matchBody)
                                 end if
@@ -2373,16 +2463,26 @@ public final class YouTubeMusicProvider: MediaProvider {
         let executeMatchBlock: String
         if withStateProbe {
             executeMatchBlock = """
-            set res to \(jsAction)
-            if res is not missing value and (res as string) is not "" then
-                return "OK" & sep & (res as string)
-            end if
-            return "1"
+            try
+                set res to \(jsAction)
+                if res is not missing value and (res as string) is not "" then
+                    return "OK" & sep & (res as string)
+                end if
+                return "1"
+            on error errMsg number errNum
+                if errNum is -1743 then error errMsg number errNum
+                return "JS_ERR" & sep & errMsg
+            end try
             """
         } else {
             executeMatchBlock = """
-            \(jsAction)
-            return "1"
+            try
+                \(jsAction)
+                return "1"
+            on error errMsg number errNum
+                if errNum is -1743 then error errMsg number errNum
+                return "JS_ERR" & sep & errMsg
+            end try
             """
         }
 
@@ -2461,6 +2561,15 @@ public final class YouTubeMusicProvider: MediaProvider {
         }
         if output == "1" {
             return (true, nil)
+        }
+        let jsErrPrefix = "JS_ERR" + MediaParsing.fieldSeparator
+        if output.hasPrefix(jsErrPrefix) {
+            let errLower = output.dropFirst(jsErrPrefix.count).lowercased()
+            if errLower.contains("javascript") || errLower.contains("turned off") || errLower.contains("apple events") {
+                jsUnsupportedBundleIDs[browser.bundleID.lowercased()] = Date()
+                setJSDisabled(true, for: browser)
+            }
+            return (false, nil)
         }
         let okPrefix = "OK" + MediaParsing.fieldSeparator
         if output.hasPrefix(okPrefix) {
@@ -2557,35 +2666,17 @@ public final class YouTubeMusicProvider: MediaProvider {
         return "(function(){try{\(actionJS)\(Constants.jsProbeBody)}catch(e){return '';}})()"
     }
 
-    private nonisolated static func escapeForAppleScript(_ value: String) -> String {
+    nonisolated static func escapeForAppleScript(_ value: String) -> String {
         value
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\0", with: "")
     }
 }
 
 // MARK: - In-Process MediaRemote Fallback (macOS 12.0 – 15.3)
-
-private final class MediaRemoteLockedBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: T
-
-    init(_ initial: T) {
-        self.storage = initial
-    }
-
-    func set(_ value: T) {
-        lock.lock()
-        storage = value
-        lock.unlock()
-    }
-
-    func get() -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return storage
-    }
-}
 
 private struct MediaRemoteSnapshot: Sendable {
     let bundleID: String
@@ -2609,11 +2700,51 @@ private struct MediaRemoteRawInfo: Sendable {
     let timestamp: Date?
 }
 
+private final class OnceResumeBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+    private var timeoutWorkItem: DispatchWorkItem?
+
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+
+    func setTimeoutWorkItem(_ item: DispatchWorkItem) {
+        lock.lock()
+        if continuation == nil {
+            lock.unlock()
+            item.cancel()
+            return
+        }
+        timeoutWorkItem = item
+        lock.unlock()
+    }
+
+    func resume(_ value: T) {
+        lock.lock()
+        guard let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        continuation = nil
+        let workItem = timeoutWorkItem
+        timeoutWorkItem = nil
+        lock.unlock()
+
+        workItem?.cancel()
+        cont.resume(returning: value)
+    }
+}
+
 private enum MediaRemoteBridge {
-    private typealias GetNowPlayingClientFn = @convention(c) (DispatchQueue, @escaping (AnyObject?) -> Void) -> Void
+    private typealias ClientCallbackBlock = @convention(block) (AnyObject?) -> Void
+    private typealias InfoCallbackBlock = @convention(block) (CFDictionary?) -> Void
+    private typealias IsPlayingCallbackBlock = @convention(block) (UInt8) -> Void
+
+    private typealias GetNowPlayingClientFn = @convention(c) (DispatchQueue, ClientCallbackBlock) -> Void
     private typealias ClientGetBundleIdentifierFn = @convention(c) (AnyObject) -> Unmanaged<CFString>?
-    private typealias GetNowPlayingInfoFn = @convention(c) (DispatchQueue, @escaping (CFDictionary?) -> Void) -> Void
-    private typealias GetNowPlayingIsPlayingFn = @convention(c) (DispatchQueue, @escaping (UInt8) -> Void) -> Void
+    private typealias GetNowPlayingInfoFn = @convention(c) (DispatchQueue, InfoCallbackBlock) -> Void
+    private typealias GetNowPlayingIsPlayingFn = @convention(c) (DispatchQueue, IsPlayingCallbackBlock) -> Void
 
     private struct Symbols: @unchecked Sendable {
         let getNowPlayingClient: GetNowPlayingClientFn
@@ -2621,6 +2752,11 @@ private enum MediaRemoteBridge {
         let getNowPlayingInfo: GetNowPlayingInfoFn
         let getNowPlayingIsPlaying: GetNowPlayingIsPlayingFn
     }
+
+    private static let callbackQueue = DispatchQueue(
+        label: "com.tibatibangoding.tibatibanotch.mediaremote",
+        qos: .utility
+    )
 
     private static let symbols: Symbols? = {
         guard let handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW) else {
@@ -2641,7 +2777,25 @@ private enum MediaRemoteBridge {
         )
     }()
 
-    static func fetchNowPlaying(allowedBrowserBundleIDs: Set<String>) -> MediaRemoteSnapshot? {
+    private static func withTimeout<T: Sendable>(
+        seconds: TimeInterval,
+        fallback: T,
+        operation: @escaping @Sendable (@escaping @Sendable (T) -> Void) -> Void
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            let box = OnceResumeBox(continuation)
+            let timeoutItem = DispatchWorkItem {
+                box.resume(fallback)
+            }
+            box.setTimeoutWorkItem(timeoutItem)
+            callbackQueue.asyncAfter(deadline: .now() + seconds, execute: timeoutItem)
+            operation { value in
+                box.resume(value)
+            }
+        }
+    }
+
+    static func fetchNowPlaying(allowedBrowserBundleIDs: Set<String>) async -> MediaRemoteSnapshot? {
         // macOS 15.4+ restricts direct MediaRemote access to Apple-signed binaries.
         if ProcessInfo.processInfo.isOperatingSystemAtLeast(
             OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 0)
@@ -2654,22 +2808,20 @@ private enum MediaRemoteBridge {
             return nil
         }
 
-        let callbackQueue = DispatchQueue(label: "com.tibatibangoding.tibatibanotch.mediaremote")
-
-        let clientBundleIDBox = MediaRemoteLockedBox<String?>(nil)
-        let clientSemaphore = DispatchSemaphore(value: 0)
-        symbols.getNowPlayingClient(callbackQueue) { client in
-            if let client = client,
-               let unmanagedID = symbols.clientGetBundleIdentifier(client) {
-                clientBundleIDBox.set(unmanagedID.takeUnretainedValue() as String)
+        let rawBundleID = await withTimeout(seconds: 0.4, fallback: Optional<String>.none) { finish in
+            let callback: ClientCallbackBlock = { client in
+                var found: String? = nil
+                if let client = client,
+                   let unmanagedID = symbols.clientGetBundleIdentifier(client) {
+                    found = (unmanagedID.takeUnretainedValue() as String)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                finish(found)
             }
-            clientSemaphore.signal()
+            symbols.getNowPlayingClient(callbackQueue, callback)
         }
 
-        guard clientSemaphore.wait(timeout: .now() + 0.4) == .success,
-              let rawBundleID = clientBundleIDBox.get()?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawBundleID.isEmpty else {
+        guard let rawBundleID = rawBundleID, !rawBundleID.isEmpty else {
             return nil
         }
 
@@ -2682,56 +2834,58 @@ private enum MediaRemoteBridge {
             return nil
         }
 
-        let infoBox = MediaRemoteLockedBox<MediaRemoteRawInfo?>(nil)
-        let isPlayingBox = MediaRemoteLockedBox<Bool?>(nil)
-        let group = DispatchGroup()
+        async let infoResult = withTimeout(seconds: 0.4, fallback: Optional<MediaRemoteRawInfo>.none) { finish in
+            let callback: InfoCallbackBlock = { cfDict in
+                guard let dict = cfDict as? [String: Any] else {
+                    finish(nil)
+                    return
+                }
+                let title = (dict["kMRMediaRemoteNowPlayingInfoTitle"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !title.isEmpty else {
+                    finish(nil)
+                    return
+                }
+                let artist = (dict["kMRMediaRemoteNowPlayingInfoArtist"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let album = (dict["kMRMediaRemoteNowPlayingInfoAlbum"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let artworkData = dict["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data
+                let duration = max(0, (dict["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue ?? 0)
+                let elapsed = max(0, (dict["kMRMediaRemoteNowPlayingInfoElapsedTime"] as? NSNumber)?.doubleValue ?? 0)
+                let rate = (dict["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue
+                let timestamp = dict["kMRMediaRemoteNowPlayingInfoTimestamp"] as? Date
 
-        group.enter()
-        symbols.getNowPlayingInfo(callbackQueue) { cfDict in
-            defer { group.leave() }
-            guard let dict = cfDict as? [String: Any] else { return }
-
-            let title = (dict["kMRMediaRemoteNowPlayingInfoTitle"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !title.isEmpty else { return }
-
-            let artist = (dict["kMRMediaRemoteNowPlayingInfoArtist"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let album = (dict["kMRMediaRemoteNowPlayingInfoAlbum"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let artworkData = dict["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data
-            let duration = max(0, (dict["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue ?? 0)
-            let elapsed = max(0, (dict["kMRMediaRemoteNowPlayingInfoElapsedTime"] as? NSNumber)?.doubleValue ?? 0)
-            let rate = (dict["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue
-            let timestamp = dict["kMRMediaRemoteNowPlayingInfoTimestamp"] as? Date
-
-            infoBox.set(
-                MediaRemoteRawInfo(
-                    title: title,
-                    artist: artist,
-                    album: album,
-                    artworkData: artworkData,
-                    duration: duration.isFinite ? duration : 0,
-                    elapsedTime: elapsed.isFinite ? elapsed : 0,
-                    playbackRate: rate.flatMap { $0.isFinite ? $0 : nil },
-                    timestamp: timestamp
+                finish(
+                    MediaRemoteRawInfo(
+                        title: title,
+                        artist: artist,
+                        album: album,
+                        artworkData: artworkData,
+                        duration: duration.isFinite ? duration : 0,
+                        elapsedTime: elapsed.isFinite ? elapsed : 0,
+                        playbackRate: rate.flatMap { $0.isFinite ? $0 : nil },
+                        timestamp: timestamp
+                    )
                 )
-            )
+            }
+            symbols.getNowPlayingInfo(callbackQueue, callback)
         }
 
-        group.enter()
-        symbols.getNowPlayingIsPlaying(callbackQueue) { playingFlag in
-            isPlayingBox.set(playingFlag != 0)
-            group.leave()
+        async let isPlayingResult = withTimeout(seconds: 0.4, fallback: Optional<Bool>.none) { finish in
+            let callback: IsPlayingCallbackBlock = { playingFlag in
+                finish(playingFlag != 0)
+            }
+            symbols.getNowPlayingIsPlaying(callbackQueue, callback)
         }
 
-        guard group.wait(timeout: .now() + 0.4) == .success,
-              let info = infoBox.get() else {
+        guard let info = await infoResult else {
             return nil
         }
+        let reportedPlaying = await isPlayingResult
 
         let isPlaying: Bool
-        switch (isPlayingBox.get(), info.playbackRate) {
+        switch (reportedPlaying, info.playbackRate) {
         case let (reported?, rate?):
             isPlaying = reported && rate > 0
         case let (reported?, nil):

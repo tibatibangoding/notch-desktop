@@ -4,8 +4,15 @@ import SwiftUI
 struct MediaSettingsTab: View {
     @ObservedObject var settingsStore: SettingsStore
     @ObservedObject var mediaManager: MediaControllerManager
+    @ObservedObject private var youtubeMusic: YouTubeMusicProvider
 
     @State private var extensionNote: String? = nil
+
+    init(settingsStore: SettingsStore, mediaManager: MediaControllerManager) {
+        self.settingsStore = settingsStore
+        self.mediaManager = mediaManager
+        self._youtubeMusic = ObservedObject(wrappedValue: mediaManager.youtubeMusic)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -14,7 +21,7 @@ struct MediaSettingsTab: View {
                 footer: "When multiple players are active, Tiba Tiba Notch prioritizes sources from top to bottom."
             ) {
                 VStack(spacing: 6) {
-                    let ordered = normalizedPriority()
+                    let ordered = MediaSource.normalizedPriority(settingsStore.settings.mediaPriority)
                     ForEach(Array(ordered.enumerated()), id: \.element.id) { index, source in
                         HStack(spacing: 10) {
                             Text("\(index + 1).")
@@ -80,21 +87,21 @@ struct MediaSettingsTab: View {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    if !mediaManager.youtubeMusic.detectedRunningBrowserNames.isEmpty {
-                        Text("Detected running: \(mediaManager.youtubeMusic.detectedRunningBrowserNames.joined(separator: ", "))")
+                    if !youtubeMusic.detectedRunningBrowserNames.isEmpty {
+                        Text("Detected running: \(youtubeMusic.detectedRunningBrowserNames.joined(separator: ", "))")
                             .font(.system(size: 11, weight: .regular))
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    if !mediaManager.youtubeMusic.automationDeniedBrowserNames.isEmpty {
-                        let names = mediaManager.youtubeMusic.automationDeniedBrowserNames
+                    if !youtubeMusic.automationDeniedBrowserNames.isEmpty {
+                        let names = youtubeMusic.automationDeniedBrowserNames
                         HStack(alignment: .center, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(NotchTheme.warningAmber)
 
-                            Text("Automation permission denied for \(names.joined(separator: ", ")). Grant access in System Settings → Privacy & Security → Automation.")
+                            Text("Automation permission denied for \(names.joined(separator: ", ")). Grant access in \(Self.automationPrivacyPath).")
                                 .font(.system(size: 11, weight: .regular))
                                 .foregroundColor(NotchTheme.warningAmber)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -109,15 +116,15 @@ struct MediaSettingsTab: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                    } else if !mediaManager.youtubeMusic.jsDisabledBrowserNames.isEmpty && !mediaManager.isYTMusicBridgeConnected {
-                        Text(Self.jsDisabledTipText(for: mediaManager.youtubeMusic.jsDisabledBrowserNames))
+                    } else if !youtubeMusic.jsDisabledBrowserNames.isEmpty && !mediaManager.isYTMusicBridgeConnected {
+                        Text(Self.jsDisabledTipText(for: youtubeMusic.jsDisabledBrowserNames))
                             .font(.system(size: 11, weight: .regular))
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
                     HStack(alignment: .center, spacing: 10) {
-                        if let heartbeat = mediaManager.youtubeMusic.lastBridgeHeartbeat {
+                        if let heartbeat = youtubeMusic.lastBridgeHeartbeat {
                             Text("Last heartbeat: \(Self.timestampFormatter.string(from: heartbeat))")
                                 .font(.system(size: 11, weight: .regular, design: .monospaced))
                                 .foregroundColor(.secondary)
@@ -173,26 +180,15 @@ struct MediaSettingsTab: View {
             }
         }
         .onAppear {
-            let normalized = normalizedPriority()
+            let normalized = MediaSource.normalizedPriority(settingsStore.settings.mediaPriority)
             if settingsStore.settings.mediaPriority != normalized {
                 settingsStore.settings.mediaPriority = normalized
             }
         }
     }
 
-    private func normalizedPriority() -> [MediaSource] {
-        var result: [MediaSource] = []
-        for source in settingsStore.settings.mediaPriority where !result.contains(source) {
-            result.append(source)
-        }
-        for source in MediaSource.allCases where !result.contains(source) {
-            result.append(source)
-        }
-        return result
-    }
-
     private func moveSource(at index: Int, direction: Int) {
-        var list = normalizedPriority()
+        var list = MediaSource.normalizedPriority(settingsStore.settings.mediaPriority)
         let destination = index + direction
         guard list.indices.contains(index), list.indices.contains(destination) else { return }
         list.swapAt(index, destination)
@@ -209,9 +205,6 @@ struct MediaSettingsTab: View {
             candidateURLs.append(resourceURL.appendingPathComponent(folderName, isDirectory: true))
             candidateURLs.append(resourceURL.appendingPathComponent(relativePath, isDirectory: true))
         }
-
-        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
-        candidateURLs.append(bundleParent.appendingPathComponent(relativePath, isDirectory: true))
 
         var walkURL = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
         for _ in 0..<5 {
@@ -237,6 +230,14 @@ struct MediaSettingsTab: View {
             pasteboard.clearContents()
             pasteboard.setString(relativePath, forType: .string)
             extensionNote = "Extension folder not found at default locations. Copied '\(relativePath)' to clipboard."
+        }
+    }
+
+    private static var automationPrivacyPath: String {
+        if #available(macOS 13.0, *) {
+            return "System Settings → Privacy & Security → Automation"
+        } else {
+            return "System Preferences → Security & Privacy → Privacy → Automation"
         }
     }
 

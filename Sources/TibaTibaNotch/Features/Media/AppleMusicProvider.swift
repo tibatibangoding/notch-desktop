@@ -14,7 +14,10 @@ public final class AppleMusicProvider: MediaProvider {
     private nonisolated(unsafe) var distributedObserver: NSObjectProtocol?
     private nonisolated(unsafe) var launchObserver: NSObjectProtocol?
     private nonisolated(unsafe) var terminateObserver: NSObjectProtocol?
-    private var delayedRefreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var refreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var delayedRefreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var artworkTask: Task<Void, Never>?
+    private var inFlightArtworkKey: String?
     private var refreshGeneration: UInt64 = 0
     private var cachedArtworkKey: String?
     private var cachedArtworkData: Data?
@@ -32,7 +35,9 @@ public final class AppleMusicProvider: MediaProvider {
         if let observer = terminateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
+        refreshTask?.cancel()
         delayedRefreshTask?.cancel()
+        artworkTask?.cancel()
     }
 
     public func startObserving() {
@@ -45,7 +50,7 @@ public final class AppleMusicProvider: MediaProvider {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.refresh()
+                self?.scheduleRefresh()
             }
         }
 
@@ -58,7 +63,7 @@ public final class AppleMusicProvider: MediaProvider {
             let bundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
             guard bundleID == Self.bundleIdentifier else { return }
             Task { @MainActor [weak self] in
-                await self?.refresh()
+                self?.scheduleRefresh()
             }
         }
 
@@ -74,9 +79,7 @@ public final class AppleMusicProvider: MediaProvider {
             }
         }
 
-        Task { @MainActor [weak self] in
-            await self?.refresh()
-        }
+        scheduleRefresh()
     }
 
     public func stopObserving() {
@@ -95,8 +98,21 @@ public final class AppleMusicProvider: MediaProvider {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             terminateObserver = nil
         }
+        refreshTask?.cancel()
+        refreshTask = nil
         delayedRefreshTask?.cancel()
         delayedRefreshTask = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        inFlightArtworkKey = nil
+    }
+
+    private func scheduleRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor [weak self] in
+            guard let self = self, self.isObserving, !Task.isCancelled else { return }
+            await self.refresh()
+        }
     }
 
     public func refresh() async {
@@ -130,6 +146,7 @@ public final class AppleMusicProvider: MediaProvider {
         """
 
         guard let output = await AppleScriptRunner.run(metadataScript, timeoutSeconds: 2.5),
+              isObserving,
               !Task.isCancelled,
               generation == refreshGeneration else {
             return
@@ -141,6 +158,7 @@ public final class AppleMusicProvider: MediaProvider {
         }
 
         if output == "stopped" {
+            cancelArtworkFetch()
             cachedArtworkKey = nil
             cachedArtworkData = nil
             currentTrack = nil
@@ -154,6 +172,7 @@ public final class AppleMusicProvider: MediaProvider {
         let stateString = parts[0].lowercased()
         let title = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else {
+            cancelArtworkFetch()
             currentTrack = nil
             onUpdate?(nil)
             return
@@ -167,15 +186,7 @@ public final class AppleMusicProvider: MediaProvider {
         let isPlaying = stateString == "playing"
 
         let artworkKey = "\(title)|\(artist)|\(album)"
-        let artworkData: Data?
-        if artworkKey == cachedArtworkKey {
-            artworkData = cachedArtworkData
-        } else {
-            artworkData = await fetchArtworkData()
-            guard !Task.isCancelled, generation == refreshGeneration else { return }
-            cachedArtworkKey = artworkKey
-            cachedArtworkData = artworkData
-        }
+        let artworkData: Data? = (artworkKey == cachedArtworkKey) ? cachedArtworkData : nil
 
         let track = MediaTrack(
             title: title,
@@ -192,6 +203,10 @@ public final class AppleMusicProvider: MediaProvider {
 
         currentTrack = track
         onUpdate?(track)
+
+        if artworkData == nil {
+            fetchArtworkAsync(forKey: artworkKey)
+        }
     }
 
     public func send(_ command: MediaCommand) async {
@@ -200,47 +215,103 @@ public final class AppleMusicProvider: MediaProvider {
             return
         }
 
-        let script: String
+        let action: String
         switch command {
         case .playPause:
-            script = #"tell application "Music" to playpause"#
+            action = "playpause"
         case .play:
-            script = #"tell application "Music" to play"#
+            action = "play"
         case .pause:
-            script = #"tell application "Music" to pause"#
+            action = "pause"
         case .next:
-            script = #"tell application "Music" to next track"#
+            action = "next track"
         case .previous:
-            script = #"tell application "Music" to previous track"#
+            action = "previous track"
         case .seek(let seconds):
             let formatted = MediaParsing.formatPOSIXSeconds(seconds)
-            script = #"tell application "Music" to set player position to \#(formatted)"#
+            action = "set player position to \(formatted)"
         }
 
+        let script = """
+        tell application "Music"
+            if it is running then \(action)
+        end tell
+        """
+
         _ = await AppleScriptRunner.run(script, timeoutSeconds: 2.0)
+        guard isObserving else { return }
         scheduleDelayedRefresh()
     }
 
-    private func fetchArtworkData() async -> Data? {
-        let artworkScript = """
-        tell application "Music"
-            if it is not running then return ""
-            try
-                if (count of artworks of current track) > 0 then
-                    return raw data of artwork 1 of current track
-                end if
-            on error
-                return ""
-            end try
-        end tell
-        return ""
-        """
-
-        guard let rawOutput = await AppleScriptRunner.run(artworkScript, timeoutSeconds: 3.0) else {
-            return nil
+    private func fetchArtworkAsync(forKey key: String) {
+        if inFlightArtworkKey == key, artworkTask != nil {
+            return
         }
+        cancelArtworkFetch()
+        inFlightArtworkKey = key
 
-        return MediaParsing.decodeAppleScriptRawData(rawOutput)
+        artworkTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.inFlightArtworkKey == key {
+                    self?.inFlightArtworkKey = nil
+                    self?.artworkTask = nil
+                }
+            }
+
+            let artworkScript = """
+            tell application "Music"
+                if it is not running then return ""
+                try
+                    if (count of artworks of current track) > 0 then
+                        return raw data of artwork 1 of current track
+                    end if
+                on error
+                    return ""
+                end try
+            end tell
+            return ""
+            """
+
+            guard let rawOutput = await AppleScriptRunner.run(artworkScript, timeoutSeconds: 3.0),
+                  !Task.isCancelled,
+                  let self = self,
+                  self.isObserving,
+                  self.inFlightArtworkKey == key else {
+                return
+            }
+
+            let decoded = await Task.detached(priority: .utility) {
+                MediaParsing.decodeAppleScriptRawData(rawOutput)
+            }.value
+
+            guard !Task.isCancelled,
+                  self.isObserving,
+                  self.inFlightArtworkKey == key else {
+                return
+            }
+
+            // Do not permanently cache nil artwork on transient failures so subsequent refreshes retry.
+            guard let data = decoded else {
+                return
+            }
+
+            self.cachedArtworkKey = key
+            self.cachedArtworkData = data
+
+            guard let track = self.currentTrack else { return }
+            let currentKey = "\(track.title)|\(track.artist)|\(track.album)"
+            guard currentKey == key else { return }
+
+            let updated = track.updating(artworkData: data)
+            self.currentTrack = updated
+            self.onUpdate?(updated)
+        }
+    }
+
+    private func cancelArtworkFetch() {
+        artworkTask?.cancel()
+        artworkTask = nil
+        inFlightArtworkKey = nil
     }
 
     private func isMusicAppRunning() -> Bool {
@@ -251,6 +322,7 @@ public final class AppleMusicProvider: MediaProvider {
 
     private func handleAppTerminated() {
         isAvailable = false
+        cancelArtworkFetch()
         cachedArtworkKey = nil
         cachedArtworkData = nil
         if currentTrack != nil {
@@ -263,7 +335,7 @@ public final class AppleMusicProvider: MediaProvider {
         delayedRefreshTask?.cancel()
         delayedRefreshTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 180_000_000)
-            guard !Task.isCancelled, let self = self else { return }
+            guard !Task.isCancelled, let self = self, self.isObserving else { return }
             await self.refresh()
         }
     }

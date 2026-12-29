@@ -14,8 +14,10 @@ public final class SpotifyProvider: MediaProvider {
     private nonisolated(unsafe) var distributedObserver: NSObjectProtocol?
     private nonisolated(unsafe) var launchObserver: NSObjectProtocol?
     private nonisolated(unsafe) var terminateObserver: NSObjectProtocol?
-    private var delayedRefreshTask: Task<Void, Never>?
-    private var artworkTask: Task<Void, Never>?
+    private nonisolated(unsafe) var refreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var delayedRefreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var artworkTask: Task<Void, Never>?
+    private var inFlightArtworkURL: URL?
     private var refreshGeneration: UInt64 = 0
     private var isObserving = false
 
@@ -31,6 +33,7 @@ public final class SpotifyProvider: MediaProvider {
         if let observer = terminateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
+        refreshTask?.cancel()
         delayedRefreshTask?.cancel()
         artworkTask?.cancel()
     }
@@ -45,7 +48,7 @@ public final class SpotifyProvider: MediaProvider {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.refresh()
+                self?.scheduleRefresh()
             }
         }
 
@@ -58,7 +61,7 @@ public final class SpotifyProvider: MediaProvider {
             let bundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
             guard bundleID == Self.bundleIdentifier else { return }
             Task { @MainActor [weak self] in
-                await self?.refresh()
+                self?.scheduleRefresh()
             }
         }
 
@@ -74,9 +77,7 @@ public final class SpotifyProvider: MediaProvider {
             }
         }
 
-        Task { @MainActor [weak self] in
-            await self?.refresh()
-        }
+        scheduleRefresh()
     }
 
     public func stopObserving() {
@@ -95,10 +96,19 @@ public final class SpotifyProvider: MediaProvider {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             terminateObserver = nil
         }
+        refreshTask?.cancel()
+        refreshTask = nil
         delayedRefreshTask?.cancel()
         delayedRefreshTask = nil
-        artworkTask?.cancel()
-        artworkTask = nil
+        cancelArtworkFetch()
+    }
+
+    private func scheduleRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor [weak self] in
+            guard let self = self, self.isObserving, !Task.isCancelled else { return }
+            await self.refresh()
+        }
     }
 
     public func refresh() async {
@@ -136,6 +146,7 @@ public final class SpotifyProvider: MediaProvider {
         """
 
         guard let output = await AppleScriptRunner.run(metadataScript, timeoutSeconds: 2.5),
+              isObserving,
               !Task.isCancelled,
               generation == refreshGeneration else {
             return
@@ -147,7 +158,7 @@ public final class SpotifyProvider: MediaProvider {
         }
 
         if output == "stopped" {
-            artworkTask?.cancel()
+            cancelArtworkFetch()
             currentTrack = nil
             onUpdate?(nil)
             return
@@ -159,6 +170,7 @@ public final class SpotifyProvider: MediaProvider {
         let stateString = parts[0].lowercased()
         let title = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else {
+            cancelArtworkFetch()
             currentTrack = nil
             onUpdate?(nil)
             return
@@ -185,7 +197,7 @@ public final class SpotifyProvider: MediaProvider {
             }
         }
 
-        guard !Task.isCancelled, generation == refreshGeneration else { return }
+        guard isObserving, !Task.isCancelled, generation == refreshGeneration else { return }
 
         let track = MediaTrack(
             title: title,
@@ -214,54 +226,69 @@ public final class SpotifyProvider: MediaProvider {
             return
         }
 
-        let script: String
+        let action: String
         switch command {
         case .playPause:
-            script = #"tell application "Spotify" to playpause"#
+            action = "playpause"
         case .play:
-            script = #"tell application "Spotify" to play"#
+            action = "play"
         case .pause:
-            script = #"tell application "Spotify" to pause"#
+            action = "pause"
         case .next:
-            script = #"tell application "Spotify" to next track"#
+            action = "next track"
         case .previous:
-            script = #"tell application "Spotify" to previous track"#
+            action = "previous track"
         case .seek(let seconds):
             let formatted = MediaParsing.formatPOSIXSeconds(seconds)
-            script = #"tell application "Spotify" to set player position to \#(formatted)"#
+            action = "set player position to \(formatted)"
         }
 
+        let script = """
+        tell application "Spotify"
+            if it is running then \(action)
+        end tell
+        """
+
         _ = await AppleScriptRunner.run(script, timeoutSeconds: 2.0)
+        guard isObserving else { return }
         scheduleDelayedRefresh()
     }
 
     private func fetchArtworkAsync(for url: URL) {
-        artworkTask?.cancel()
+        if inFlightArtworkURL == url, artworkTask != nil {
+            return
+        }
+        cancelArtworkFetch()
+        inFlightArtworkURL = url
+
         artworkTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.inFlightArtworkURL == url {
+                    self?.inFlightArtworkURL = nil
+                    self?.artworkTask = nil
+                }
+            }
+
             let data = await MediaArtworkCache.shared.fetchData(from: url)
             guard !Task.isCancelled,
                   let self = self,
+                  self.isObserving,
                   let data = data,
                   let track = self.currentTrack,
                   track.artworkURL == url else {
                 return
             }
 
-            let updated = MediaTrack(
-                title: track.title,
-                artist: track.artist,
-                album: track.album,
-                artworkData: data,
-                artworkURL: track.artworkURL,
-                duration: track.duration,
-                position: track.position,
-                isPlaying: track.isPlaying,
-                source: track.source,
-                updatedAt: track.updatedAt
-            )
+            let updated = track.updating(artworkData: data)
             self.currentTrack = updated
             self.onUpdate?(updated)
         }
+    }
+
+    private func cancelArtworkFetch() {
+        artworkTask?.cancel()
+        artworkTask = nil
+        inFlightArtworkURL = nil
     }
 
     private func isSpotifyRunning() -> Bool {
@@ -272,8 +299,7 @@ public final class SpotifyProvider: MediaProvider {
 
     private func handleAppTerminated() {
         isAvailable = false
-        artworkTask?.cancel()
-        artworkTask = nil
+        cancelArtworkFetch()
         if currentTrack != nil {
             currentTrack = nil
             onUpdate?(nil)
@@ -284,7 +310,7 @@ public final class SpotifyProvider: MediaProvider {
         delayedRefreshTask?.cancel()
         delayedRefreshTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 180_000_000)
-            guard !Task.isCancelled, let self = self else { return }
+            guard !Task.isCancelled, let self = self, self.isObserving else { return }
             await self.refresh()
         }
     }
