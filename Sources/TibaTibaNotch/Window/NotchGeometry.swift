@@ -98,7 +98,7 @@ public enum NotchGeometry {
         if metrics.hasPhysicalNotch {
             switch state {
             case .idle:
-                let extraWidth: CGFloat = hasIdleActivity ? 96 : 64
+                let extraWidth: CGFloat = hasIdleActivity ? 116 : 108
                 width = max(metrics.notchWidth + extraWidth, ref.width + extraWidth)
                 height = metrics.notchHeight
             case .compactPill:

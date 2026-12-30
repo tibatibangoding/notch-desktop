@@ -140,9 +140,9 @@ public struct NotchContainerView<
     }
 
     private var mascotAnchorPoint: CGPoint? {
-        appState.panelScreenFrame.width > 0
-            ? CGPoint(x: appState.panelScreenFrame.minX + 18, y: appState.panelScreenFrame.midY)
-            : nil
+        guard appState.panelScreenFrame.width > 0 else { return nil }
+        let xOffset: CGFloat = appState.hasPhysicalNotch ? 28 : 24
+        return CGPoint(x: appState.panelScreenFrame.minX + xOffset, y: appState.panelScreenFrame.midY)
     }
 
     @ViewBuilder
@@ -161,10 +161,12 @@ public struct NotchContainerView<
                             NotchMascotView(
                                 mood: mascotMood,
                                 mediaAccentHex: appState.activeMediaAccentHex,
+                                appearance: appState.mascotAppearance,
                                 isActive: mascotActive,
                                 isHovered: isHoveringIdle,
                                 anchorScreenPoint: mascotAnchorPoint,
-                                canvasSize: 28
+                                canvasSize: 22,
+                                canvasWidth: 38
                             )
                         }
                     }
@@ -176,7 +178,7 @@ public struct NotchContainerView<
                     mascotRightWingIndicator
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(currentShape)
                 .onHover { hovering in
@@ -190,7 +192,7 @@ public struct NotchContainerView<
                     Group {
                         if appState.isMediaPlaying && appState.pendingAgentCount == 0 {
                             let shiftedAnchorPoint = mascotAnchorPoint.map {
-                                CGPoint(x: $0.x + 26, y: $0.y)
+                                CGPoint(x: $0.x + 28, y: $0.y)
                             }
                             HStack(spacing: 6) {
                                 idleArtworkThumbnail(size: 20)
@@ -198,20 +200,24 @@ public struct NotchContainerView<
                                 NotchMascotView(
                                     mood: mascotMood,
                                     mediaAccentHex: appState.activeMediaAccentHex,
+                                    appearance: appState.mascotAppearance,
                                     isActive: mascotActive,
                                     isHovered: isHoveringIdle,
                                     anchorScreenPoint: shiftedAnchorPoint,
-                                    canvasSize: 24
+                                    canvasSize: 22,
+                                    canvasWidth: 36
                                 )
                             }
                         } else {
                             NotchMascotView(
                                 mood: mascotMood,
                                 mediaAccentHex: appState.activeMediaAccentHex,
+                                appearance: appState.mascotAppearance,
                                 isActive: mascotActive,
                                 isHovered: isHoveringIdle,
                                 anchorScreenPoint: mascotAnchorPoint,
-                                canvasSize: 26
+                                canvasSize: 24,
+                                canvasWidth: 42
                             )
                         }
                     }
@@ -254,9 +260,7 @@ public struct NotchContainerView<
                         if appState.hasIdleActivity {
                             rightIdleIndicator
                         } else {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .medium))
-                                .foregroundColor(Color.white.opacity(0.32))
+                            Color.clear
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -320,9 +324,7 @@ public struct NotchContainerView<
                 maxHeight: 15
             )
         } else {
-            Image(systemName: "chevron.down")
-                .font(.system(size: 8, weight: .medium))
-                .foregroundColor(Color.white.opacity(0.30))
+            Color.clear
         }
     }
 

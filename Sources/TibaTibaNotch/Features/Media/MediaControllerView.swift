@@ -4,10 +4,41 @@ import SwiftUI
 public struct MediaControllerView: View {
     @ObservedObject var manager: MediaControllerManager
     @ObservedObject private var youtubeMusic: YouTubeMusicProvider
+    private let appState: AppState?
 
-    public init(manager: MediaControllerManager) {
+    public init(manager: MediaControllerManager, appState: AppState? = nil) {
         self.manager = manager
         self._youtubeMusic = ObservedObject(wrappedValue: manager.youtubeMusic)
+        self.appState = appState
+    }
+
+    public nonisolated static func mascotMood(isPlaying: Bool) -> NotchMascotMood {
+        isPlaying ? .dancing : .calm
+    }
+
+    public nonisolated static func isExpandedMediaMascotActive(
+        notchState: NotchState,
+        selectedTab: NotchTab,
+        isPanelVisible: Bool,
+        isScreenAsleep: Bool
+    ) -> Bool {
+        notchState == .expandedStandard
+            && selectedTab == .media
+            && isPanelVisible
+            && !isScreenAsleep
+    }
+
+    public nonisolated static func mascotAnchorPoint(
+        panelScreenFrame: NSRect,
+        isEmptyState: Bool
+    ) -> CGPoint? {
+        guard panelScreenFrame.width > 0, panelScreenFrame.height > 0 else {
+            return nil
+        }
+        if isEmptyState {
+            return CGPoint(x: panelScreenFrame.midX, y: panelScreenFrame.minY + 135)
+        }
+        return CGPoint(x: panelScreenFrame.maxX - 57, y: panelScreenFrame.minY + 48)
     }
 
     public var body: some View {
@@ -159,25 +190,33 @@ public struct MediaControllerView: View {
 
             Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .overlay(trailingMascotOverlay(for: track), alignment: .trailing)
+    }
+
+    @ViewBuilder
+    private func trailingMascotOverlay(for track: MediaTrack) -> some View {
+        if let appState = appState {
+            MediaMascotStageView(
+                appState: appState,
+                isPlaying: track.isPlaying,
+                accentHex: track.source.accentHex,
+                isEmptyState: false,
+                canvasSize: 44,
+                canvasWidth: 78
+            )
+        }
     }
 
     // MARK: - Empty State
 
     private var emptyStateContent: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             VStack(spacing: 6) {
-                ZStack {
-                    Circle()
-                        .fill(NotchTheme.cardSurface)
-                        .frame(width: 44, height: 44)
-                        .overlay(
-                            Circle()
-                                .stroke(NotchTheme.hairlineStroke, lineWidth: 1)
-                        )
-
-                    Image(systemName: "music.note.list")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(NotchTheme.secondaryText)
+                if let appState = appState {
+                    MediaEmptyStateHeaderIcon(appState: appState)
+                } else {
+                    MediaEmptyStateFallbackIcon()
                 }
 
                 Text("Nothing Playing")
@@ -448,5 +487,123 @@ private struct MediaProgressSectionView: View {
             return String(format: "%d:%02d:%02d", hours, minutes, secs)
         }
         return String(format: "%02d:%02d", minutes, secs)
+    }
+}
+
+private struct MediaMascotStageView: View {
+    @ObservedObject var appState: AppState
+    let isPlaying: Bool
+    let accentHex: String?
+    let isEmptyState: Bool
+    let canvasSize: CGFloat
+    let canvasWidth: CGFloat
+
+    @State private var isHovered: Bool = false
+    @State private var slapPulse: Int = 0
+    @State private var interactionGlowHex: String? = nil
+
+    var body: some View {
+        if appState.showIdleMascot {
+            let isActive = MediaControllerView.isExpandedMediaMascotActive(
+                notchState: appState.notchState,
+                selectedTab: appState.selectedTab,
+                isPanelVisible: appState.isPanelVisible,
+                isScreenAsleep: appState.isScreenAsleep
+            )
+            let mood = MediaControllerView.mascotMood(isPlaying: isPlaying)
+            let anchor = MediaControllerView.mascotAnchorPoint(
+                panelScreenFrame: appState.panelScreenFrame,
+                isEmptyState: isEmptyState
+            )
+            let glow = glowStyle
+
+            Button {
+                slapPulse &+= 1
+            } label: {
+                NotchMascotView(
+                    mood: mood,
+                    mediaAccentHex: isPlaying ? accentHex : nil,
+                    appearance: appState.mascotAppearance,
+                    isActive: isActive,
+                    isHovered: isHovered,
+                    anchorScreenPoint: anchor,
+                    canvasSize: canvasSize,
+                    canvasWidth: canvasWidth,
+                    slapPulse: slapPulse,
+                    targetFPS: NotchMascotClock.expandedFPS,
+                    onInteractionGlowHexChanged: { hex in
+                        Task { @MainActor in
+                            if interactionGlowHex != hex {
+                                interactionGlowHex = hex
+                            }
+                        }
+                    }
+                )
+                .shadow(
+                    color: glow.color.opacity(glow.opacity),
+                    radius: 7,
+                    x: 0,
+                    y: 2
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isHovered = hovering
+            }
+            .help(isPlaying ? "Tiba · Playing" : "Tiba")
+            .accessibilityLabel(isPlaying ? "Mascot dancing to music" : "Mascot")
+        }
+    }
+
+    private var glowStyle: (color: Color, opacity: Double) {
+        if let overrideHex = interactionGlowHex {
+            return (Color(hex: overrideHex), 0.48)
+        }
+        if isPlaying {
+            let dancing = NotchMascotEngine.resolveDancingColors(
+                appearance: appState.mascotAppearance,
+                mediaAccentHex: accentHex
+            )
+            return (Color(hex: dancing.glowHex), appState.mascotAppearance.useMediaAccentWhenPlaying ? 0.34 : 0.28)
+        }
+        return (Color(hex: appState.mascotAppearance.glowHex), 0.28)
+    }
+}
+
+private struct MediaEmptyStateHeaderIcon: View {
+    @ObservedObject var appState: AppState
+
+    var body: some View {
+        if appState.showIdleMascot {
+            MediaMascotStageView(
+                appState: appState,
+                isPlaying: false,
+                accentHex: nil,
+                isEmptyState: true,
+                canvasSize: 48,
+                canvasWidth: 96
+            )
+        } else {
+            MediaEmptyStateFallbackIcon()
+        }
+    }
+}
+
+private struct MediaEmptyStateFallbackIcon: View {
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(NotchTheme.cardSurface)
+                .frame(width: 44, height: 44)
+                .overlay(
+                    Circle()
+                        .stroke(NotchTheme.hairlineStroke, lineWidth: 1)
+                )
+
+            Image(systemName: "music.note.list")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundColor(NotchTheme.secondaryText)
+        }
     }
 }

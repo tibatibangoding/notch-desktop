@@ -67,7 +67,7 @@ public final class DependencyContainer {
                 )
             },
             media: {
-                MediaControllerView(manager: media)
+                MediaControllerView(manager: media, appState: resolvedAppState)
             },
             discord: {
                 MiniDiscordView(
