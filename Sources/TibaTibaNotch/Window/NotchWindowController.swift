@@ -71,6 +71,7 @@ public final class NotchWindowController: NSWindowController {
         self.cachedFullscreenBehavior = settingsStore.settings.fullscreenBehavior
         self.baselineDragChangeCount = NSPasteboard(name: .drag).changeCount
         appState.showIdleMascot = settingsStore.settings.showIdleMascot
+        appState.mascotAppearance = settingsStore.settings.mascotAppearance
 
         let initialScreen = NotchGeometry.resolveScreen(
             preference: settingsStore.settings.displayPreference,
@@ -285,6 +286,19 @@ public final class NotchWindowController: NSWindowController {
                 guard let self = self else { return }
                 if self.appState.showIdleMascot != showMascot {
                     self.appState.showIdleMascot = showMascot
+                }
+            }
+            .store(in: &cancellables)
+
+        settingsStore.$settings
+            .map(\.mascotAppearance)
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] appearance in
+                guard let self = self else { return }
+                if self.appState.mascotAppearance != appearance {
+                    self.appState.mascotAppearance = appearance
                 }
             }
             .store(in: &cancellables)

@@ -21,6 +21,7 @@ public final class AppState: ObservableObject {
     @Published public var physicalNotchWidth: CGFloat = 0
     @Published public var physicalNotchHeight: CGFloat = 0
     @Published public var showIdleMascot: Bool = true
+    @Published public var mascotAppearance: MascotAppearance = .default
     public var panelScreenFrame: NSRect = .zero
 
     public var hasIdleActivity: Bool {
