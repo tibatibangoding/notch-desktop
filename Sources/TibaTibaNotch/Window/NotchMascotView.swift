@@ -964,12 +964,20 @@ public final class NotchMascotEngine: ObservableObject {
 
     // MARK: - Drawing
 
-    public func draw(context: GraphicsContext, size: CGSize) {
-        let usableW = size.width * 0.86
+    public nonisolated static func bodySize(for size: CGSize) -> CGSize {
+        let widthFraction: CGFloat = size.width >= 70 ? 0.78 : 0.86
+        let usableW = size.width * widthFraction
         let usableH = size.height * 0.68
         let targetAspect: CGFloat = size.width < 46 ? 2.12 : 2.38
         let bw = min(usableW, usableH * targetAspect)
         let bh = bw / targetAspect
+        return CGSize(width: bw, height: bh)
+    }
+
+    public func draw(context: GraphicsContext, size: CGSize) {
+        let body = Self.bodySize(for: size)
+        let bw = body.width
+        let bh = body.height
         let cx = size.width * 0.5 + ox * (bh * 0.9)
         let cy = size.height * 0.5 + oy * (bh * 0.75)
 

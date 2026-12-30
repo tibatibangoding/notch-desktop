@@ -38,7 +38,7 @@ public struct MediaControllerView: View {
         if isEmptyState {
             return CGPoint(x: panelScreenFrame.midX, y: panelScreenFrame.minY + 135)
         }
-        return CGPoint(x: panelScreenFrame.maxX - 57, y: panelScreenFrame.minY + 48)
+        return CGPoint(x: panelScreenFrame.maxX - 60, y: panelScreenFrame.minY + 40)
     }
 
     public var body: some View {
@@ -202,9 +202,10 @@ public struct MediaControllerView: View {
                 isPlaying: track.isPlaying,
                 accentHex: track.source.accentHex,
                 isEmptyState: false,
-                canvasSize: 44,
-                canvasWidth: 78
+                canvasSize: 64,
+                canvasWidth: 84
             )
+            .offset(y: 8)
         }
     }
 
