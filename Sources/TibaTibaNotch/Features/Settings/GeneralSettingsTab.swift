@@ -4,6 +4,7 @@ import SwiftUI
 
 struct GeneralSettingsTab: View {
     @ObservedObject var settingsStore: SettingsStore
+    var onOpenMascotCustomization: (() -> Void)? = nil
 
     @State private var connectedScreens: [(id: String, name: String)] = []
     @State private var showResetConfirmation = false
@@ -37,25 +38,20 @@ struct GeneralSettingsTab: View {
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 18) {
             SettingsSectionCard("Startup & Display") {
-                Toggle(isOn: launchAtLoginBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Launch at Login")
-                            .font(.system(size: 13, weight: .medium))
-                        Text("Automatically start Tiba Tiba Notch when you sign in to macOS.")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
+                SettingsToggleRow(
+                    title: "Launch at Login",
+                    subtitle: "Automatically start Tiba Tiba Notch when you sign in to macOS.",
+                    isOn: launchAtLoginBinding
+                )
 
-                Divider()
+                SettingsCardDivider()
 
-                HStack {
-                    Text("Notch Display")
-                        .font(.system(size: 13, weight: .medium))
-                    Spacer()
+                SettingsRow(
+                    title: "Notch Display",
+                    subtitle: "Choose which monitor hosts the notch panel."
+                ) {
                     Picker("", selection: $settingsStore.settings.displayPreference) {
                         Text("Built-in Display").tag(DisplayPreference.builtIn)
                         Text("Primary Display").tag(DisplayPreference.primary)
@@ -75,15 +71,15 @@ struct GeneralSettingsTab: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(width: 210)
+                    .frame(width: 200)
                 }
 
-                Divider()
+                SettingsCardDivider()
 
-                HStack {
-                    Text("Fullscreen Behavior")
-                        .font(.system(size: 13, weight: .medium))
-                    Spacer()
+                SettingsRow(
+                    title: "Fullscreen Behavior",
+                    subtitle: "Control visibility when another app enters fullscreen."
+                ) {
                     Picker("", selection: $settingsStore.settings.fullscreenBehavior) {
                         ForEach(FullscreenBehavior.allCases) { behavior in
                             Text(behavior.displayName).tag(behavior)
@@ -91,50 +87,51 @@ struct GeneralSettingsTab: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(width: 210)
+                    .frame(width: 200)
                 }
             }
 
-            SettingsSectionCard(
-                "Interaction",
-                footer: "Hover delay controls how long the pointer must rest on the notch before expanding."
-            ) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Hover Delay")
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer()
+            SettingsSectionCard("Notch Interaction") {
+                VStack(alignment: .leading, spacing: 8) {
+                    SettingsRow(
+                        title: "Hover Delay",
+                        subtitle: "How long the pointer must rest on the notch before expanding."
+                    ) {
                         Text("\(settingsStore.settings.hoverDelayMs) ms")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.accentColor)
-                            .frame(minWidth: 56, alignment: .trailing)
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(NotchTheme.accentBlue)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule()
+                                    .fill(NotchTheme.accentBlue.opacity(0.14))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(NotchTheme.accentBlue.opacity(0.26), lineWidth: 0.75)
+                            )
+                            .frame(minWidth: 64, alignment: .trailing)
                     }
 
                     Slider(value: hoverDelayBinding, in: 0...800, step: 20)
+
+                    HStack {
+                        Text("0 ms · Instant")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color.white.opacity(0.38))
+                        Spacer()
+                        Text("800 ms · Relaxed")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color.white.opacity(0.38))
+                    }
                 }
 
-                Divider()
+                SettingsCardDivider()
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Global Toggle Hotkey")
-                            .font(.system(size: 13, weight: .medium))
-                        Text("Current shortcut: \(settingsStore.settings.globalHotkey.displayString)")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundColor(.secondary)
-                    }
-
-                    Spacer()
-
-                    Text(settingsStore.settings.globalHotkey.displayString)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.25))
-                        )
-
+                SettingsRow(
+                    title: "Global Toggle Hotkey",
+                    subtitle: "Expand or collapse the notch from anywhere."
+                ) {
                     Picker("", selection: hotkeyPresetBinding) {
                         ForEach(availableHotkeyOptions, id: \.displayString) { preset in
                             Text(preset.displayString).tag(preset.displayString)
@@ -142,35 +139,37 @@ struct GeneralSettingsTab: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(width: 112)
+                    .frame(width: 120)
                 }
 
-                Divider()
+                SettingsCardDivider()
 
-                Toggle(isOn: $settingsStore.settings.showIdleMascot) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show idle notch mascot")
-                            .font(.system(size: 13, weight: .medium))
-                        Text("Display the animated companion mascot in the idle notch")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundColor(.secondary)
+                SettingsRow(
+                    title: "Show Tiba Notch Mascot",
+                    subtitle: "Display the animated Tiba mascot in the idle notch and media player."
+                ) {
+                    HStack(spacing: 10) {
+                        if let onOpenMascotCustomization = onOpenMascotCustomization {
+                            Button("Customize…") {
+                                onOpenMascotCustomization()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Toggle("", isOn: $settingsStore.settings.showIdleMascot)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
                 }
-                .toggleStyle(.switch)
             }
 
             SettingsSectionCard("Defaults") {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Reset Settings")
-                            .font(.system(size: 13, weight: .medium))
-                        Text("Restore all tabs to their factory default values.")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundColor(.secondary)
-                    }
-
-                    Spacer()
-
+                SettingsRow(
+                    title: "Reset Settings",
+                    subtitle: "Restore all preferences to their factory default values."
+                ) {
                     Button("Reset to Defaults…") {
                         showResetConfirmation = true
                     }
@@ -191,7 +190,7 @@ struct GeneralSettingsTab: View {
                 settingsStore.applyLaunchAtLogin(settingsStore.settings.launchAtLogin)
             }
         } message: {
-            Text("All preferences across General, AI Agents, Media, Discord, Converter, and About will revert to defaults.")
+            Text("All preferences across General, Mascot, AI Agents, Media, Discord, Converter, and About will revert to defaults.")
         }
     }
 

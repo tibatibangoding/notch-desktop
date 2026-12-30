@@ -6,44 +6,42 @@ struct ConverterSettingsTab: View {
     @ObservedObject var converterManager: ConverterManager
 
     @State private var copiedHintID: String? = nil
+    @State private var copiedHintResetTask: Task<Void, Never>? = nil
     @State private var binaryRefreshTask: Task<Void, Never>? = nil
 
     private static let overridableBinaries = ["ffmpeg", "pandoc", "7zz", "magick"]
     private static let defaultOutputFolder = "~/Downloads/TibaTibaNotch"
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 18) {
             SettingsSectionCard("Output & Quality") {
-                HStack {
-                    Text("Output Location")
-                        .font(.system(size: 13, weight: .medium))
-                    Spacer()
+                SettingsRow(title: "Output Location") {
                     Picker("", selection: outputModeBinding) {
                         Text("Same as source").tag(OutputLocationMode.sameAsSource)
                         Text("Custom folder").tag(OutputLocationMode.custom)
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 240)
+                    .frame(width: 236)
                 }
 
                 if case let .custom(path) = settingsStore.settings.converterOutputLocation {
                     HStack(spacing: 8) {
                         Text(path.isEmpty ? Self.defaultOutputFolder : path)
                             .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                            .foregroundColor(.secondary)
+                            .foregroundColor(Color.white.opacity(0.75))
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
                             .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color(nsColor: .textBackgroundColor))
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(SettingsPalette.recessedFill)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .stroke(SettingsPalette.cardBorder, lineWidth: 0.75)
                             )
 
                         Button("Choose…") {
@@ -53,19 +51,12 @@ struct ConverterSettingsTab: View {
                     }
                 }
 
-                Divider()
+                SettingsCardDivider()
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Default Quality Preset")
-                            .font(.system(size: 13, weight: .medium))
-                        Text(settingsStore.settings.defaultQualityPreset.summary)
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundColor(.secondary)
-                    }
-
-                    Spacer()
-
+                SettingsRow(
+                    title: "Default Quality Preset",
+                    subtitle: settingsStore.settings.defaultQualityPreset.summary
+                ) {
                     Picker("", selection: $settingsStore.settings.defaultQualityPreset) {
                         ForEach(QualityPreset.allCases) { preset in
                             Text(preset.displayName).tag(preset)
@@ -81,12 +72,22 @@ struct ConverterSettingsTab: View {
                 "Custom Binary Path Overrides",
                 footer: "Leave empty to auto-detect tools in Homebrew and system directories."
             ) {
-                VStack(spacing: 8) {
+                VStack(spacing: 9) {
                     ForEach(Array(Self.overridableBinaries.enumerated()), id: \.element) { index, binaryName in
                         HStack(spacing: 8) {
                             Text(binaryName)
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .frame(width: 60, alignment: .leading)
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(Color.white.opacity(0.88))
+                                .frame(width: 62, alignment: .center)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(SettingsPalette.recessedFill)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(SettingsPalette.cardBorder, lineWidth: 0.75)
+                                )
 
                             TextField(
                                 "Auto-detect",
@@ -110,7 +111,7 @@ struct ConverterSettingsTab: View {
                         }
 
                         if index < Self.overridableBinaries.count - 1 {
-                            Divider()
+                            SettingsCardDivider()
                         }
                     }
                 }
@@ -119,9 +120,11 @@ struct ConverterSettingsTab: View {
             SettingsSectionCard("Detected Tools") {
                 HStack {
                     let availableCount = converterManager.binaryStatuses.filter { $0.isAvailable }.count
-                    Text("\(availableCount) of \(converterManager.binaryStatuses.count) tools detected")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.secondary)
+                    let totalCount = converterManager.binaryStatuses.count
+                    SettingsStatusBadge(
+                        text: "\(availableCount) / \(totalCount) detected",
+                        color: availableCount == totalCount ? NotchTheme.successGreen : NotchTheme.accentBlue
+                    )
 
                     Spacer()
 
@@ -133,13 +136,13 @@ struct ConverterSettingsTab: View {
                     .controlSize(.small)
                 }
 
-                Divider()
+                SettingsCardDivider()
 
                 VStack(spacing: 8) {
                     ForEach(Array(converterManager.binaryStatuses.enumerated()), id: \.element.id) { index, status in
                         binaryStatusRow(status)
                         if index < converterManager.binaryStatuses.count - 1 {
-                            Divider()
+                            SettingsCardDivider()
                         }
                     }
                 }
@@ -151,20 +154,25 @@ struct ConverterSettingsTab: View {
         .onDisappear {
             binaryRefreshTask?.cancel()
             binaryRefreshTask = nil
+            copiedHintResetTask?.cancel()
+            copiedHintResetTask = nil
         }
     }
 
     private func binaryStatusRow(_ status: BinaryStatus) -> some View {
         let brewCommand = Self.extractBrewCommand(from: status.installHint)
+        let isCopied = copiedHintID == status.id
+
         return HStack(alignment: .center, spacing: 10) {
             Circle()
                 .fill(status.isAvailable ? NotchTheme.successGreen : NotchTheme.warningAmber)
-                .frame(width: 8, height: 8)
+                .frame(width: 7, height: 7)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(status.name)
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
 
                     Text(status.isAvailable ? "Detected" : "Missing")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -174,13 +182,13 @@ struct ConverterSettingsTab: View {
                 if let resolvedPath = status.path, status.isAvailable {
                     Text(resolvedPath)
                         .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Color.white.opacity(0.48))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else {
                     Text(status.installHint)
                         .font(.system(size: 10.5, weight: .regular))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Color.white.opacity(0.54))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -188,16 +196,22 @@ struct ConverterSettingsTab: View {
             Spacer()
 
             if !status.isAvailable, let brewCommand = brewCommand {
-                Button(copiedHintID == status.id ? "Copied" : "Copy Hint") {
+                Button {
                     let pasteboard = NSPasteboard.general
                     pasteboard.clearContents()
                     pasteboard.setString(brewCommand, forType: .string)
                     copiedHintID = status.id
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                    copiedHintResetTask?.cancel()
+                    copiedHintResetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        guard !Task.isCancelled else { return }
                         if copiedHintID == status.id {
                             copiedHintID = nil
                         }
                     }
+                } label: {
+                    Text(isCopied ? "Copied" : "Copy Hint")
+                        .foregroundColor(isCopied ? NotchTheme.successGreen : .white)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

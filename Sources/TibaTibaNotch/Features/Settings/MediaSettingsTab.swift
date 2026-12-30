@@ -7,6 +7,7 @@ struct MediaSettingsTab: View {
     @ObservedObject private var youtubeMusic: YouTubeMusicProvider
 
     @State private var extensionNote: String? = nil
+    @State private var showFirefoxGuide: Bool = false
 
     init(settingsStore: SettingsStore, mediaManager: MediaControllerManager) {
         self.settingsStore = settingsStore
@@ -15,25 +16,43 @@ struct MediaSettingsTab: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 18) {
             SettingsSectionCard(
                 "Player Priority",
                 footer: "When multiple players are active, Tiba Tiba Notch prioritizes sources from top to bottom."
             ) {
-                VStack(spacing: 6) {
+                VStack(spacing: 8) {
                     let ordered = MediaSource.normalizedPriority(settingsStore.settings.mediaPriority)
                     ForEach(Array(ordered.enumerated()), id: \.element.id) { index, source in
                         HStack(spacing: 10) {
-                            Text("\(index + 1).")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.secondary)
-                                .frame(width: 20, alignment: .trailing)
+                            Text("\(index + 1)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(Color.white.opacity(0.62))
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(SettingsPalette.recessedFill)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(SettingsPalette.cardBorder, lineWidth: 0.75)
+                                )
 
-                            MediaSourceIcon(source: source, size: 18)
-                                .frame(width: 20, height: 20)
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Color(hex: source.accentHex).opacity(0.12))
+                                    .frame(width: 28, height: 28)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
+                                    )
+
+                                MediaSourceIcon(source: source, size: 18)
+                            }
 
                             Text(source.displayName)
                                 .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(.white)
 
                             Spacer()
 
@@ -59,124 +78,145 @@ struct MediaSettingsTab: View {
                             .disabled(index == ordered.count - 1)
                             .help("Move down")
                         }
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 2)
 
                         if index < ordered.count - 1 {
-                            Divider()
+                            SettingsCardDivider()
                         }
                     }
                 }
             }
 
             SettingsSectionCard("YouTube Music Web Bridge") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text("Companion Extension")
-                            .font(.system(size: 13, weight: .medium))
+                SettingsRow(
+                    title: "Companion Extension",
+                    subtitle: "Adds live progress, artwork, and seek on Chromium & Firefox/Zen browsers."
+                ) {
+                    SettingsStatusBadge(
+                        text: mediaManager.isYTMusicBridgeConnected ? "Connected" : "Standby",
+                        color: mediaManager.isYTMusicBridgeConnected ? NotchTheme.successGreen : NotchTheme.warningAmber
+                    )
+                }
 
-                        SettingsStatusBadge(
-                            text: mediaManager.isYTMusicBridgeConnected ? "Connected" : "Standby",
-                            color: mediaManager.isYTMusicBridgeConnected ? NotchTheme.successGreen : NotchTheme.warningAmber
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("Detected running:")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color.white.opacity(0.50))
+                        Text(
+                            youtubeMusic.detectedRunningBrowserNames.isEmpty
+                                ? "None"
+                                : youtubeMusic.detectedRunningBrowserNames.joined(separator: ", ")
                         )
-
-                        Spacer()
-                    }
-
-                    Text("All installed browsers are scanned automatically (Chrome, Arc, Brave, Edge, Vivaldi, Opera, Safari, Orion, Dia, Firefox, Zen, etc.). The companion extension adds live progress, artwork, and seek on Chromium and Firefox/Zen browsers.")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if !youtubeMusic.detectedRunningBrowserNames.isEmpty {
-                        Text("Detected running: \(youtubeMusic.detectedRunningBrowserNames.joined(separator: ", "))")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if !youtubeMusic.automationDeniedBrowserNames.isEmpty {
-                        let names = youtubeMusic.automationDeniedBrowserNames
-                        HStack(alignment: .center, spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(NotchTheme.warningAmber)
-
-                            Text("Automation permission denied for \(names.joined(separator: ", ")). Grant access in \(Self.automationPrivacyPath).")
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundColor(NotchTheme.warningAmber)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Spacer(minLength: 4)
-
-                            Button("Open Automation Settings") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    } else if !youtubeMusic.jsDisabledBrowserNames.isEmpty && !mediaManager.isYTMusicBridgeConnected {
-                        Text(Self.jsDisabledTipText(for: youtubeMusic.jsDisabledBrowserNames))
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    HStack(alignment: .center, spacing: 10) {
-                        if let heartbeat = youtubeMusic.lastBridgeHeartbeat {
-                            Text("Last heartbeat: \(Self.timestampFormatter.string(from: heartbeat))")
-                                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        } else {
-                            Text("No bridge heartbeat received yet. Browser fallback remains active.")
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Spacer()
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Color.white.opacity(0.84))
+                        Spacer(minLength: 0)
                     }
 
                     HStack(spacing: 8) {
-                        Button("Reveal Chromium Extension") {
-                            revealCompanionExtension(folderName: "ytmusic-bridge")
+                        Text("Last heartbeat:")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color.white.opacity(0.50))
+                        if let heartbeat = youtubeMusic.lastBridgeHeartbeat {
+                            Text(Self.timestampFormatter.string(from: heartbeat))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(NotchTheme.successGreen)
+                        } else {
+                            Text("Waiting (browser fallback active)")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundColor(Color.white.opacity(0.62))
                         }
-                        .buttonStyle(.bordered)
-
-                        Button("Reveal Zen / Firefox Extension") {
-                            revealCompanionExtension(folderName: "ytmusic-bridge-firefox")
-                        }
-                        .buttonStyle(.bordered)
-
-                        Spacer()
+                        Spacer(minLength: 0)
                     }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(SettingsPalette.recessedFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(SettingsPalette.cardBorder, lineWidth: 0.75)
+                )
 
-                    Text("Zen / Firefox: open about:debugging#/runtime/this-firefox → click Load Temporary Add-on…\nSelect manifest.json inside ytmusic-bridge-firefox (Manifest V2 auto-enables localhost access).")
+                if !youtubeMusic.automationDeniedBrowserNames.isEmpty {
+                    let names = youtubeMusic.automationDeniedBrowserNames
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(NotchTheme.warningAmber)
+
+                        Text("Automation permission denied for \(names.joined(separator: ", ")). Grant access in \(Self.automationPrivacyPath).")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundColor(NotchTheme.warningAmber)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Spacer(minLength: 4)
+
+                        Button("Open Automation Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(NotchTheme.warningAmber.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(NotchTheme.warningAmber.opacity(0.28), lineWidth: 0.75)
+                    )
+                } else if !youtubeMusic.jsDisabledBrowserNames.isEmpty && !mediaManager.isYTMusicBridgeConnected {
+                    Text(Self.jsDisabledTipText(for: youtubeMusic.jsDisabledBrowserNames))
                         .font(.system(size: 11, weight: .regular))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Color.white.opacity(0.56))
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                HStack(spacing: 8) {
+                    Button("Reveal Chromium Extension") {
+                        revealCompanionExtension(folderName: "ytmusic-bridge")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Reveal Zen / Firefox Extension") {
+                        revealCompanionExtension(folderName: "ytmusic-bridge-firefox")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+                }
+
+                SettingsCardDivider()
+
+                DisclosureGroup("Firefox / Zen Setup Guide", isExpanded: $showFirefoxGuide) {
+                    Text("Open about:debugging#/runtime/this-firefox → click Load Temporary Add-on…\nSelect manifest.json inside ytmusic-bridge-firefox (Manifest V2 auto-enables localhost access).")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundColor(Color.white.opacity(0.62))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 6)
+                }
+                .font(.system(size: 12, weight: .medium))
 
                 if let note = extensionNote, !note.isEmpty {
                     Text(note)
                         .font(.system(size: 11, weight: .regular))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Color.white.opacity(0.62))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
             SettingsSectionCard("Display Behavior") {
-                Toggle(isOn: $settingsStore.settings.autoHideMediaWhenPaused) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Auto-hide indicator when paused")
-                            .font(.system(size: 13, weight: .medium))
-                        Text("Collapse the notch media indicator when playback is paused.")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
+                SettingsToggleRow(
+                    title: "Auto-hide indicator when paused",
+                    subtitle: "Collapse the notch media indicator when playback is paused.",
+                    isOn: $settingsStore.settings.autoHideMediaWhenPaused
+                )
             }
         }
         .onAppear {

@@ -17,34 +17,31 @@ struct AgentsSettingsTab: View {
     @State private var copiedAgentResetTask: Task<Void, Never>? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 18) {
             SettingsSectionCard(
                 "Local Hook Server",
                 footer: "Listens strictly on loopback (127.0.0.1). Restart the server after changing the port or bearer token."
             ) {
-                HStack(spacing: 10) {
-                    Text("Status")
-                        .font(.system(size: 13, weight: .medium))
+                SettingsRow(title: "Server Status") {
+                    HStack(spacing: 10) {
+                        if queueManager.serverIsRunning {
+                            SettingsStatusBadge(
+                                text: "Running · 127.0.0.1:\(queueManager.serverBoundPort)",
+                                color: NotchTheme.successGreen
+                            )
+                        } else {
+                            SettingsStatusBadge(
+                                text: "Stopped",
+                                color: NotchTheme.dangerRed
+                            )
+                        }
 
-                    if queueManager.serverIsRunning {
-                        SettingsStatusBadge(
-                            text: "Running (127.0.0.1:\(queueManager.serverBoundPort))",
-                            color: NotchTheme.successGreen
-                        )
-                    } else {
-                        SettingsStatusBadge(
-                            text: "Stopped",
-                            color: NotchTheme.dangerRed
-                        )
+                        Button("Restart Server") {
+                            commitPortIfValid()
+                            queueManager.restartServer()
+                        }
+                        .buttonStyle(.bordered)
                     }
-
-                    Spacer()
-
-                    Button("Restart Server") {
-                        commitPortIfValid()
-                        queueManager.restartServer()
-                    }
-                    .buttonStyle(.bordered)
                 }
 
                 if let serverError = queueManager.lastServerError, !serverError.isEmpty {
@@ -54,30 +51,28 @@ struct AgentsSettingsTab: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Divider()
+                SettingsCardDivider()
 
-                HStack(spacing: 10) {
-                    Text("Server Port")
-                        .font(.system(size: 13, weight: .medium))
-                    Spacer()
-                    Text("127.0.0.1:")
-                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                        .foregroundColor(.secondary)
+                SettingsRow(
+                    title: "Server Port",
+                    subtitle: "Loopback interface 127.0.0.1"
+                ) {
+                    HStack(spacing: 8) {
+                        TextField("7842", text: $portText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .frame(width: 76)
+                            .onChange(of: portText) { newValue in
+                                validatePortInput(newValue)
+                            }
 
-                    TextField("7842", text: $portText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .frame(width: 78)
-                        .onChange(of: portText) { newValue in
-                            validatePortInput(newValue)
-                        }
-
-                    Stepper(
-                        "",
-                        value: portStepperBinding,
-                        in: 1024...65535
-                    )
-                    .labelsHidden()
+                        Stepper(
+                            "",
+                            value: portStepperBinding,
+                            in: 1024...65535
+                        )
+                        .labelsHidden()
+                    }
                 }
 
                 if let portError = portError {
@@ -86,31 +81,34 @@ struct AgentsSettingsTab: View {
                         .foregroundColor(NotchTheme.dangerRed)
                 }
 
-                Divider()
+                SettingsCardDivider()
 
-                HStack(spacing: 8) {
-                    Text("Bearer Token")
-                        .font(.system(size: 13, weight: .medium))
-                    Spacer()
-                    Group {
-                        if showBearerToken {
-                            TextField("Optional token", text: $settingsStore.settings.hookBearerToken)
-                        } else {
-                            SecureField("Optional token", text: $settingsStore.settings.hookBearerToken)
+                SettingsRow(
+                    title: "Bearer Token",
+                    subtitle: "Optional shared secret for hook requests."
+                ) {
+                    HStack(spacing: 6) {
+                        Group {
+                            if showBearerToken {
+                                TextField("Optional token", text: $settingsStore.settings.hookBearerToken)
+                            } else {
+                                SecureField("Optional token", text: $settingsStore.settings.hookBearerToken)
+                            }
                         }
-                    }
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, weight: .regular, design: .monospaced))
-                    .frame(width: 220)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, weight: .regular, design: .monospaced))
+                        .frame(width: 200)
 
-                    Button {
-                        showBearerToken.toggle()
-                    } label: {
-                        Image(systemName: showBearerToken ? "eye.slash" : "eye")
-                            .font(.system(size: 12, weight: .medium))
+                        Button {
+                            showBearerToken.toggle()
+                        } label: {
+                            Image(systemName: showBearerToken ? "eye.slash" : "eye")
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(width: 24, height: 20)
+                        }
+                        .buttonStyle(.bordered)
+                        .help(showBearerToken ? "Hide token" : "Show token")
                     }
-                    .buttonStyle(.bordered)
-                    .help(showBearerToken ? "Hide token" : "Show token")
                 }
             }
 
@@ -143,7 +141,7 @@ struct AgentsSettingsTab: View {
                             sessionRuleCleared = false
                         }
                     } label: {
-                        Text(sessionRuleCleared ? "Session Rules Cleared" : "Clear Always-Allow Session Rules")
+                        Text(sessionRuleCleared ? "Session Rules Cleared" : "Clear Session Rules")
                     }
                     .buttonStyle(.bordered)
                 }
@@ -151,17 +149,17 @@ struct AgentsSettingsTab: View {
                 if let feedback = installFeedback ?? hookInstaller.lastInstallMessage, !feedback.isEmpty {
                     Text(feedback)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(installIsError ? NotchTheme.dangerRed : .secondary)
+                        .foregroundColor(installIsError ? NotchTheme.dangerRed : Color.white.opacity(0.64))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
             SettingsSectionCard("Enabled Agents") {
-                VStack(spacing: 8) {
+                VStack(spacing: 9) {
                     ForEach(Array(AgentKind.allCases.enumerated()), id: \.element.id) { index, agent in
                         agentRow(for: agent)
                         if index < AgentKind.allCases.count - 1 {
-                            Divider()
+                            SettingsCardDivider()
                         }
                     }
                 }
@@ -180,22 +178,26 @@ struct AgentsSettingsTab: View {
 
     private func agentRow(for agent: AgentKind) -> some View {
         let isCopied = copiedAgent == agent
-        return HStack(spacing: 10) {
-            Circle()
-                .fill(Color(hex: agent.accentHex))
-                .frame(width: 8, height: 8)
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(hex: agent.accentHex).opacity(0.12))
+                    .frame(width: 30, height: 30)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
+                    )
 
-            Image(systemName: agent.iconName)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(Color(hex: agent.accentHex))
-                .frame(width: 18)
+                AgentSourceIcon(agent: agent, size: 18)
+            }
 
             Text(agent.displayName)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.white)
 
-            Spacer()
+            Spacer(minLength: 10)
 
-            Button(isCopied ? "Copied" : "Copy Config") {
+            Button {
                 hookInstaller.copyConfig(
                     for: agent,
                     port: settingsStore.settings.hookServerPort,
@@ -212,6 +214,9 @@ struct AgentsSettingsTab: View {
                         copiedAgent = nil
                     }
                 }
+            } label: {
+                Text(isCopied ? "Copied" : "Copy Config")
+                    .foregroundColor(isCopied ? NotchTheme.successGreen : .white)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -226,6 +231,7 @@ struct AgentsSettingsTab: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                .padding(.leading, 2)
         }
         .padding(.vertical, 2)
     }
