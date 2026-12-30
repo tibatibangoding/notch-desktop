@@ -98,15 +98,20 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         let hostingController = NSHostingController(rootView: rootView)
         let newWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 480),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 660),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         newWindow.title = "Tiba Tiba Notch Settings"
+        newWindow.titleVisibility = .hidden
+        newWindow.titlebarAppearsTransparent = true
+        newWindow.isMovableByWindowBackground = true
+        newWindow.appearance = NSAppearance(named: .darkAqua)
+        newWindow.backgroundColor = NSColor(srgbRed: 0.071, green: 0.078, blue: 0.098, alpha: 1.0)
         newWindow.contentViewController = hostingController
-        newWindow.setContentSize(NSSize(width: 680, height: 480))
-        newWindow.contentMinSize = NSSize(width: 620, height: 440)
+        newWindow.setContentSize(NSSize(width: 1080, height: 660))
+        newWindow.contentMinSize = NSSize(width: 720, height: 520)
         newWindow.isReleasedWhenClosed = false
         newWindow.delegate = self
         newWindow.center()
