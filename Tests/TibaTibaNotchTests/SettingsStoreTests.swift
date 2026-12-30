@@ -428,4 +428,122 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertGreaterThan(iconImage.size.width, 0)
         XCTAssertGreaterThan(iconImage.size.height, 0)
     }
+
+    @MainActor
+    func testMenuBarTemplateIcon() {
+        let menuIcon = AppDelegate.makeMenuBarIconImage()
+        XCTAssertTrue(menuIcon.isTemplate)
+        XCTAssertEqual(menuIcon.size.width, 24, accuracy: 0.001)
+        XCTAssertEqual(menuIcon.size.height, 18, accuracy: 0.001)
+
+        let defaultEquiv = AppDelegate.menuKeyEquivalent(for: .defaultShortcut)
+        XCTAssertEqual(defaultEquiv.keyEquivalent, "n")
+        XCTAssertEqual(defaultEquiv.modifierMask, [.option, .shift])
+
+        let spaceEquiv = AppDelegate.menuKeyEquivalent(
+            for: HotkeyShortcut(
+                keyCode: UInt32(kVK_Space),
+                modifiers: UInt32(controlKey | optionKey),
+                displayString: "⌃⌥Space"
+            )
+        )
+        XCTAssertEqual(spaceEquiv.keyEquivalent, " ")
+        XCTAssertEqual(spaceEquiv.modifierMask, [.control, .option])
+
+        let cmdShiftJ = AppDelegate.menuKeyEquivalent(
+            for: HotkeyShortcut(
+                keyCode: UInt32(kVK_ANSI_J),
+                modifiers: UInt32(cmdKey | shiftKey),
+                displayString: "⌘⇧J"
+            )
+        )
+        XCTAssertEqual(cmdShiftJ.keyEquivalent, "j")
+        XCTAssertEqual(cmdShiftJ.modifierMask, [.command, .shift])
+    }
+
+    @MainActor
+    func testHotkeyShortcutValidationFormattingAndRecorderPause() throws {
+        // Valid shortcuts
+        let optCmdK = try XCTUnwrap(
+            HotkeyShortcut.make(
+                keyCode: UInt32(kVK_ANSI_K),
+                carbonModifiers: UInt32(optionKey | cmdKey)
+            )
+        )
+        XCTAssertEqual(optCmdK.displayString, "⌥⌘K")
+        XCTAssertEqual(optCmdK.keyCode, UInt32(kVK_ANSI_K))
+        XCTAssertEqual(optCmdK.modifiers, UInt32(optionKey | cmdKey))
+        XCTAssertNil(
+            HotkeyShortcut.validate(
+                keyCode: UInt32(kVK_ANSI_K),
+                carbonModifiers: UInt32(optionKey | cmdKey)
+            )
+        )
+
+        let f6Shortcut = try XCTUnwrap(
+            HotkeyShortcut.make(
+                keyCode: UInt32(kVK_F6),
+                carbonModifiers: 0
+            )
+        )
+        XCTAssertEqual(f6Shortcut.displayString, "F6")
+        XCTAssertEqual(f6Shortcut.modifiers, 0)
+
+        // Rejected shortcuts
+        XCTAssertNil(HotkeyShortcut.make(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: 0))
+        XCTAssertNotNil(HotkeyShortcut.validate(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: 0))
+
+        XCTAssertNil(HotkeyShortcut.make(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: UInt32(shiftKey)))
+        XCTAssertNotNil(HotkeyShortcut.validate(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: UInt32(shiftKey)))
+
+        XCTAssertNil(HotkeyShortcut.make(keyCode: UInt32(kVK_ANSI_Q), carbonModifiers: UInt32(cmdKey)))
+        let reservedMsg = try XCTUnwrap(
+            HotkeyShortcut.validate(keyCode: UInt32(kVK_ANSI_Q), carbonModifiers: UInt32(cmdKey))
+        )
+        XCTAssertTrue(
+            reservedMsg.localizedCaseInsensitiveContains("reserved"),
+            "Expected reserved message, got: \(reservedMsg)"
+        )
+
+        XCTAssertNil(HotkeyShortcut.make(keyCode: UInt32(kVK_Command), carbonModifiers: UInt32(cmdKey)))
+        XCTAssertNotNil(HotkeyShortcut.validate(keyCode: UInt32(kVK_Command), carbonModifiers: UInt32(cmdKey)))
+
+        // Menu bar key equivalents for function and navigation keys
+        let f6Equiv = AppDelegate.menuKeyEquivalent(for: f6Shortcut)
+        let expectedF6 = try XCTUnwrap(UnicodeScalar(NSF6FunctionKey)).description
+        XCTAssertEqual(f6Equiv.keyEquivalent, expectedF6)
+        XCTAssertEqual(f6Equiv.modifierMask, [])
+
+        let upShortcut = try XCTUnwrap(
+            HotkeyShortcut.make(
+                keyCode: UInt32(kVK_UpArrow),
+                carbonModifiers: UInt32(controlKey | optionKey)
+            )
+        )
+        let upEquiv = AppDelegate.menuKeyEquivalent(for: upShortcut)
+        let expectedUp = try XCTUnwrap(UnicodeScalar(NSUpArrowFunctionKey)).description
+        XCTAssertEqual(upEquiv.keyEquivalent, expectedUp)
+        XCTAssertEqual(upEquiv.modifierMask, [.control, .option])
+
+        // GlobalHotkeyManager pause/resume lifecycle
+        let manager = GlobalHotkeyManager()
+        defer { manager.unregister() }
+
+        manager.register(shortcut: optCmdK)
+        let registeredBeforePause = manager.registeredShortcut
+        XCTAssertEqual(registeredBeforePause, optCmdK)
+
+        manager.pauseForRecording()
+        XCTAssertTrue(manager.isRecordingPaused)
+        XCTAssertNil(manager.registeredShortcut)
+
+        // Calling register while paused defers registration until resume.
+        manager.register(shortcut: f6Shortcut)
+        XCTAssertTrue(manager.isRecordingPaused)
+        XCTAssertNil(manager.registeredShortcut)
+
+        manager.resumeAfterRecording()
+        XCTAssertFalse(manager.isRecordingPaused)
+        XCTAssertEqual(manager.registeredShortcut, f6Shortcut)
+    }
 }
