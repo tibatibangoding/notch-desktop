@@ -7,8 +7,16 @@ echo "==> Generating Xcode project from project.yml..."
 xcodegen generate --spec project.yml
 
 BUILD_DIR="$PWD/build/Release"
-APP_BUNDLE="$BUILD_DIR/TibaTibaNotch.app"
-BINARY="$APP_BUNDLE/Contents/MacOS/TibaTibaNotch"
+OLD_APP_BUNDLE="$BUILD_DIR/TibaTibaNotch.app"
+APP_BUNDLE="$BUILD_DIR/Tiba Tiba Notch.app"
+BINARY="$APP_BUNDLE/Contents/MacOS/Tiba Tiba Notch"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+if [[ -d "$OLD_APP_BUNDLE" ]]; then
+  echo "==> Removing stale TibaTibaNotch.app bundle..."
+  "$LSREGISTER" -u "$OLD_APP_BUNDLE" 2>/dev/null || true
+  rm -rf "$OLD_APP_BUNDLE"
+fi
 
 echo "==> Building Release universal binary (arm64 + x86_64)..."
 xcodebuild \
@@ -56,5 +64,8 @@ for ARCH in arm64 x86_64; do
     exit 1
   fi
 done
+
+touch "$APP_BUNDLE"
+"$LSREGISTER" -f "$APP_BUNDLE" 2>/dev/null || true
 
 echo "==> SUCCESS: Universal binary built cleanly at $APP_BUNDLE"

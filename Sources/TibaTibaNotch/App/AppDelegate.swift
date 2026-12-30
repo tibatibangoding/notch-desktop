@@ -18,6 +18,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.setActivationPolicy(.accessory)
 
+        if let icnsURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let iconImage = NSImage(contentsOf: icnsURL) {
+            NSApp.applicationIconImage = iconImage
+        } else if let namedIcon = NSImage(named: "AppIcon") {
+            NSApp.applicationIconImage = namedIcon
+        }
+
         let container = DependencyContainer()
         self.container = container
 

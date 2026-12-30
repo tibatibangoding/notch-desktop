@@ -24,7 +24,7 @@ Requires **Xcode** and **XcodeGen** (`brew install xcodegen`).
 ./Scripts/build_universal.sh
 ```
 
-The built app bundle is output to `build/Release/TibaTibaNotch.app`.
+The built app bundle is output to `build/Release/Tiba Tiba Notch.app`.
 
 ```bash
 # Run unit tests

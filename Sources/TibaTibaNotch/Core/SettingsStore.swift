@@ -94,7 +94,7 @@ public final class SettingsStore: ObservableObject {
                     executablePath = bundleExec
                 } else {
                     executablePath = Bundle.main.bundleURL
-                        .appendingPathComponent("Contents/MacOS/TibaTibaNotch")
+                        .appendingPathComponent("Contents/MacOS/Tiba Tiba Notch")
                         .path
                 }
 
