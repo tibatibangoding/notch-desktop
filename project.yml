@@ -52,9 +52,6 @@ targets:
       - sdk: Network.framework
       - sdk: WebKit.framework
       - sdk: Carbon.framework
-      - sdk: UniformTypeIdentifiers.framework
-      - sdk: PDFKit.framework
-      - sdk: CoreImage.framework
       - sdk: ImageIO.framework
       - sdk: CryptoKit.framework
       - sdk: ServiceManagement.framework

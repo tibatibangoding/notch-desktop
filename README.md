@@ -1,6 +1,6 @@
 # Tiba Tiba Notch
 
-**Tiba Tiba Notch** (`TibaTibaNotch` / `ttn`) is a lightweight native macOS notch & menu-bar hub by **Tiba Tiba Ngoding** that unifies AI coding agent approvals, media playback control, Mini Discord, and drag-and-drop file conversion in one sleek macOS 12–compatible universal app.
+**Tiba Tiba Notch** (`TibaTibaNotch` / `ttn`) is a lightweight native macOS notch & menu-bar hub by **Tiba Tiba Ngoding** that unifies AI coding agent approvals, media playback control, and Mini Discord in one sleek macOS 12–compatible universal app.
 
 ## MVP Modules
 
@@ -8,7 +8,6 @@
 2. **AI Agents Hub** — Local HTTP/WebSocket hook server (`127.0.0.1:7842`) with blocking approval/deny/always-allow queues, plan review, and interactive Q&A cards for **Claude Code**, **Codex**, **Antigravity**, **Opencode**, and **Hermes**.
 3. **Media Controller** — Unified now-playing card, scrubbing, and transport controls for **Apple Music**, **Spotify**, and **YouTube Music** (live companion browser extension with AppleScript/JS fallback).
 4. **Mini Discord** — Hybrid OLED `WKWebView` Discord Desktop web client (servers, DMs, categories, threads, mentions, and attachments with zero per-server bot setup), optional native Local RPC voice controls (mute/deafen/disconnect), unread notifications, zoom controls, and automatic idle memory suspension.
-5. **Drop-Zone File Converter** — Drag files directly onto the notch to stage and batch-convert images, video, audio, documents, and archives using native macOS frameworks plus optional Homebrew CLI tools.
 
 ## System Requirements
 
@@ -65,13 +64,3 @@ Install the Manifest V3 extension in Chrome, Arc, or Brave for real-time track m
 4. Open [music.youtube.com](https://music.youtube.com) — the **Live Bridge** badge appears in the Media tab once connected.
 
 See [`CompanionExtension/ytmusic-bridge/README.md`](CompanionExtension/ytmusic-bridge/README.md) for custom port configuration.
-
-## Optional CLI Tools (File Converter)
-
-Native macOS frameworks handle common image and PDF conversions out of the box. Install these Homebrew tools to enable full video, audio, document, archive, and extended image format support:
-
-```bash
-brew install ffmpeg pandoc sevenzip imagemagick
-```
-
-Custom binary paths can be configured in **Settings → Converter**.
