@@ -4,38 +4,10 @@ import SwiftUI
 
 struct GeneralSettingsTab: View {
     @ObservedObject var settingsStore: SettingsStore
-    var onOpenMascotCustomization: (() -> Void)? = nil
 
+    @StateObject private var hotkeyRecorder = HotkeyRecorderController()
     @State private var connectedScreens: [(id: String, name: String)] = []
     @State private var showResetConfirmation = false
-
-    private static let hotkeyPresets: [HotkeyShortcut] = [
-        HotkeyShortcut(
-            keyCode: UInt32(kVK_ANSI_N),
-            modifiers: UInt32(optionKey | shiftKey),
-            displayString: "⌥⇧N"
-        ),
-        HotkeyShortcut(
-            keyCode: UInt32(kVK_Space),
-            modifiers: UInt32(controlKey | optionKey),
-            displayString: "⌃⌥Space"
-        ),
-        HotkeyShortcut(
-            keyCode: UInt32(kVK_ANSI_N),
-            modifiers: UInt32(optionKey | cmdKey),
-            displayString: "⌥⌘N"
-        ),
-        HotkeyShortcut(
-            keyCode: UInt32(kVK_ANSI_N),
-            modifiers: UInt32(controlKey | shiftKey),
-            displayString: "⌃⇧N"
-        ),
-        HotkeyShortcut(
-            keyCode: UInt32(kVK_ANSI_J),
-            modifiers: UInt32(cmdKey | shiftKey),
-            displayString: "⌘⇧J"
-        )
-    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -128,39 +100,139 @@ struct GeneralSettingsTab: View {
 
                 SettingsCardDivider()
 
-                SettingsRow(
-                    title: "Global Toggle Hotkey",
-                    subtitle: "Expand or collapse the notch from anywhere."
-                ) {
-                    Picker("", selection: hotkeyPresetBinding) {
-                        ForEach(availableHotkeyOptions, id: \.displayString) { preset in
-                            Text(preset.displayString).tag(preset.displayString)
+                VStack(alignment: .leading, spacing: 6) {
+                    SettingsRow(
+                        title: "Global Toggle Hotkey",
+                        subtitle: "Expand or collapse the notch from anywhere."
+                    ) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 6) {
+                                Button {
+                                    hotkeyRecorder.startRecording { recorded in
+                                        settingsStore.settings.globalHotkey = recorded
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if hotkeyRecorder.isRecording {
+                                            Circle()
+                                                .fill(NotchTheme.accentBlue)
+                                                .frame(width: 6, height: 6)
+
+                                            Text(
+                                                hotkeyRecorder.liveModifiersDisplay.isEmpty
+                                                    ? "Press shortcut…"
+                                                    : "\(hotkeyRecorder.liveModifiersDisplay)…"
+                                            )
+                                            .font(
+                                                .system(
+                                                    size: 11.5,
+                                                    weight: .medium,
+                                                    design: hotkeyRecorder.liveModifiersDisplay.isEmpty ? .default : .monospaced
+                                                )
+                                            )
+                                            .foregroundColor(
+                                                hotkeyRecorder.liveModifiersDisplay.isEmpty
+                                                    ? Color.white.opacity(0.88)
+                                                    : NotchTheme.accentBlue
+                                            )
+                                            .lineLimit(1)
+                                        } else {
+                                            Image(systemName: "keyboard")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(Color.white.opacity(0.55))
+
+                                            Text(settingsStore.settings.globalHotkey.displayString)
+                                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                                .foregroundColor(Color.white.opacity(0.92))
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    .frame(height: 28)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .pointingHandCursor(true)
+                                .help(
+                                    hotkeyRecorder.isRecording
+                                        ? "Press your shortcut or Esc to cancel"
+                                        : "Click to record a custom global shortcut"
+                                )
+
+                                if hotkeyRecorder.isRecording {
+                                    Button {
+                                        hotkeyRecorder.validationMessage = nil
+                                        hotkeyRecorder.stopRecording()
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(Color.white.opacity(0.55))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .pointingHandCursor(true)
+                                    .help("Cancel recording (Esc)")
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(minWidth: 148, minHeight: 28, maxHeight: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(
+                                        hotkeyRecorder.isRecording
+                                            ? NotchTheme.accentBlue.opacity(0.14)
+                                            : Color(hex: "#13161C")
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(
+                                        hotkeyRecorder.isRecording
+                                            ? NotchTheme.accentBlue.opacity(0.85)
+                                            : Color.white.opacity(0.12),
+                                        lineWidth: hotkeyRecorder.isRecording ? 1.25 : 0.75
+                                    )
+                            )
+                            .shadow(
+                                color: hotkeyRecorder.isRecording ? NotchTheme.accentBlue.opacity(0.28) : .clear,
+                                radius: hotkeyRecorder.isRecording ? 6 : 0
+                            )
+
+                            if settingsStore.settings.globalHotkey != .defaultShortcut && !hotkeyRecorder.isRecording {
+                                Button {
+                                    hotkeyRecorder.validationMessage = nil
+                                    settingsStore.settings.globalHotkey = .defaultShortcut
+                                } label: {
+                                    Image(systemName: "arrow.counterclockwise")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(Color.white.opacity(0.62))
+                                        .frame(width: 26, height: 28)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(Color.white.opacity(0.06))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .stroke(Color.white.opacity(0.10), lineWidth: 0.75)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .pointingHandCursor(true)
+                                .help("Reset to default shortcut (\(HotkeyShortcut.defaultShortcut.displayString))")
+                            }
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 120)
-                }
 
-                SettingsCardDivider()
-
-                SettingsRow(
-                    title: "Show Tiba Notch Mascot",
-                    subtitle: "Display the animated Tiba mascot in the idle notch and media player."
-                ) {
-                    HStack(spacing: 10) {
-                        if let onOpenMascotCustomization = onOpenMascotCustomization {
-                            Button("Customize…") {
-                                onOpenMascotCustomization()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                    if let message = hotkeyRecorder.validationMessage {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10))
+                            Text(message)
+                                .font(.system(size: 11, weight: .medium))
                         }
-
-                        Toggle("", isOn: $settingsStore.settings.showIdleMascot)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
+                        .foregroundColor(NotchTheme.dangerRed)
+                    } else if hotkeyRecorder.isRecording {
+                        Text("Press a key combination with ⌘, ⌥, ⌃, or F1–F20. Press Esc to cancel.")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundColor(Color.white.opacity(0.55))
                     }
                 }
             }
@@ -180,12 +252,23 @@ struct GeneralSettingsTab: View {
         .onAppear {
             refreshConnectedScreens()
         }
+        .onDisappear {
+            hotkeyRecorder.stopRecording()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
             refreshConnectedScreens()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            hotkeyRecorder.stopRecording()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            hotkeyRecorder.stopRecording()
         }
         .alert("Reset All Settings?", isPresented: $showResetConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Reset", role: .destructive) {
+                hotkeyRecorder.validationMessage = nil
+                hotkeyRecorder.stopRecording()
                 settingsStore.resetToDefaults()
                 settingsStore.applyLaunchAtLogin(settingsStore.settings.launchAtLogin)
             }
@@ -209,31 +292,6 @@ struct GeneralSettingsTab: View {
             get: { Double(settingsStore.settings.hoverDelayMs) },
             set: { newValue in
                 settingsStore.settings.hoverDelayMs = Int(newValue.rounded())
-            }
-        )
-    }
-
-    private var availableHotkeyOptions: [HotkeyShortcut] {
-        let current = settingsStore.settings.globalHotkey
-        if Self.hotkeyPresets.contains(current) {
-            return Self.hotkeyPresets
-        }
-        return [current] + Self.hotkeyPresets
-    }
-
-    private var hotkeyPresetBinding: Binding<String> {
-        Binding(
-            get: {
-                let options = availableHotkeyOptions
-                if let match = options.first(where: { $0 == settingsStore.settings.globalHotkey }) {
-                    return match.displayString
-                }
-                return settingsStore.settings.globalHotkey.displayString
-            },
-            set: { selectedDisplay in
-                if let match = availableHotkeyOptions.first(where: { $0.displayString == selectedDisplay }) {
-                    settingsStore.settings.globalHotkey = match
-                }
             }
         )
     }
@@ -275,5 +333,121 @@ struct GeneralSettingsTab: View {
             result.append((id: entry.id, name: label))
         }
         connectedScreens = result
+    }
+}
+
+@MainActor
+private final class HotkeyRecorderController: ObservableObject {
+    @Published var isRecording: Bool = false
+    @Published var liveModifiersDisplay: String = ""
+    @Published var validationMessage: String? = nil
+
+    private nonisolated(unsafe) var eventMonitor: Any?
+
+    deinit {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    func startRecording(onRecorded: @escaping (HotkeyShortcut) -> Void) {
+        if isRecording {
+            stopRecording()
+            return
+        }
+
+        validationMessage = nil
+        liveModifiersDisplay = ""
+        isRecording = true
+
+        NotificationCenter.default.post(
+            name: GlobalHotkeyManager.recordingStateDidChangeNotification,
+            object: nil,
+            userInfo: ["isRecording": true]
+        )
+
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self = self else { return event }
+            let shouldConsume = self.handleEvent(
+                type: event.type,
+                keyCode: event.keyCode,
+                modifierFlags: event.modifierFlags,
+                onRecorded: onRecorded
+            )
+            return shouldConsume ? nil : event
+        }
+    }
+
+    func stopRecording() {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+
+        guard isRecording else { return }
+        isRecording = false
+        liveModifiersDisplay = ""
+
+        NotificationCenter.default.post(
+            name: GlobalHotkeyManager.recordingStateDidChangeNotification,
+            object: nil,
+            userInfo: ["isRecording": false]
+        )
+    }
+
+    private func handleEvent(
+        type: NSEvent.EventType,
+        keyCode rawKeyCode: UInt16,
+        modifierFlags: NSEvent.ModifierFlags,
+        onRecorded: @escaping (HotkeyShortcut) -> Void
+    ) -> Bool {
+        guard isRecording else { return false }
+
+        if type == .flagsChanged {
+            let carbonMods = Self.carbonModifiers(from: modifierFlags)
+            liveModifiersDisplay = HotkeyShortcut.modifierDisplayString(for: carbonMods)
+            if !liveModifiersDisplay.isEmpty {
+                validationMessage = nil
+            }
+            return false
+        }
+
+        let keyCode = UInt32(rawKeyCode)
+        let carbonMods = Self.carbonModifiers(from: modifierFlags)
+
+        if keyCode == UInt32(kVK_Escape) && carbonMods == 0 {
+            validationMessage = nil
+            stopRecording()
+            return true
+        }
+
+        if HotkeyShortcut.isModifierOnlyKeyCode(keyCode) {
+            return true
+        }
+
+        if let error = HotkeyShortcut.validate(keyCode: keyCode, carbonModifiers: carbonMods) {
+            validationMessage = error
+            return true
+        }
+
+        if let shortcut = HotkeyShortcut.make(keyCode: keyCode, carbonModifiers: carbonMods) {
+            validationMessage = nil
+            onRecorded(shortcut)
+            stopRecording()
+            return true
+        }
+
+        validationMessage = "That key can't be used as a global shortcut."
+        return true
+    }
+
+    static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var carbon: UInt32 = 0
+        let masked = flags.intersection(.deviceIndependentFlagsMask)
+        if masked.contains(.control) { carbon |= UInt32(controlKey) }
+        if masked.contains(.option) { carbon |= UInt32(optionKey) }
+        if masked.contains(.shift) { carbon |= UInt32(shiftKey) }
+        if masked.contains(.command) { carbon |= UInt32(cmdKey) }
+        return carbon
     }
 }

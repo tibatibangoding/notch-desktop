@@ -208,6 +208,19 @@ public final class DependencyContainer {
                 self?.handleSettingsChanged(updated)
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: GlobalHotkeyManager.recordingStateDidChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notification in
+                guard let self = self else { return }
+                let isRecording = (notification.userInfo?["isRecording"] as? Bool) ?? false
+                if isRecording {
+                    self.globalHotkeyManager.pauseForRecording()
+                } else {
+                    self.globalHotkeyManager.resumeAfterRecording()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     private func handleSettingsChanged(_ settings: AppSettings) {

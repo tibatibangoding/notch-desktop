@@ -32,13 +32,19 @@ private let globalHotkeyEventHandler: EventHandlerUPP = { _, event, userData in
 
 @MainActor
 public final class GlobalHotkeyManager {
+    public static let recordingStateDidChangeNotification = Notification.Name(
+        "TibaTibaNotch.GlobalHotkeyRecordingStateDidChange"
+    )
+
     nonisolated static let signature: OSType = 0x5454_4E48 // 'TTNH'
     nonisolated static let hotKeyIdentifier: UInt32 = 1
 
     public var onTrigger: (() -> Void)?
     public private(set) var lastRegistrationError: String?
+    public private(set) var registeredShortcut: HotkeyShortcut?
+    public private(set) var isRecordingPaused: Bool = false
 
-    private var registeredShortcut: HotkeyShortcut?
+    private var pausedShortcut: HotkeyShortcut?
     private nonisolated(unsafe) var hotKeyRef: EventHotKeyRef?
     private nonisolated(unsafe) var eventHandlerRef: EventHandlerRef?
 
@@ -54,6 +60,12 @@ public final class GlobalHotkeyManager {
     }
 
     public func register(shortcut: HotkeyShortcut) {
+        if isRecordingPaused {
+            pausedShortcut = shortcut
+            lastRegistrationError = nil
+            return
+        }
+
         let previous = registeredShortcut
         unregister()
         lastRegistrationError = nil
@@ -72,7 +84,32 @@ public final class GlobalHotkeyManager {
         }
     }
 
+    public func pauseForRecording() {
+        guard !isRecordingPaused else { return }
+        pausedShortcut = registeredShortcut
+        isRecordingPaused = true
+        unregisterHandles()
+        registeredShortcut = nil
+    }
+
+    public func resumeAfterRecording() {
+        guard isRecordingPaused else { return }
+        isRecordingPaused = false
+        let shortcutToRestore = pausedShortcut
+        pausedShortcut = nil
+        if let shortcut = shortcutToRestore {
+            register(shortcut: shortcut)
+        }
+    }
+
     public func unregister() {
+        unregisterHandles()
+        registeredShortcut = nil
+        pausedShortcut = nil
+        isRecordingPaused = false
+    }
+
+    private func unregisterHandles() {
         if let hotKeyRef = hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil
@@ -81,7 +118,6 @@ public final class GlobalHotkeyManager {
             RemoveEventHandler(eventHandlerRef)
             self.eventHandlerRef = nil
         }
-        registeredShortcut = nil
     }
 
     private func installAndRegister(shortcut: HotkeyShortcut) -> Bool {
