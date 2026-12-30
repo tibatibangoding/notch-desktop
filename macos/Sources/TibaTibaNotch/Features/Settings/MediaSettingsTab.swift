@@ -195,7 +195,7 @@ struct MediaSettingsTab: View {
                 SettingsCardDivider()
 
                 DisclosureGroup("Firefox / Zen Setup Guide", isExpanded: $showFirefoxGuide) {
-                    Text("Open about:debugging#/runtime/this-firefox → click Load Temporary Add-on…\nSelect manifest.json inside ytmusic-bridge-firefox (Manifest V2 auto-enables localhost access).")
+                    Text("Open about:debugging#/runtime/this-firefox → click Load Temporary Add-on…\nSelect manifest.json inside the revealed Firefox extension folder (Manifest V2 auto-enables localhost access).")
                         .font(.system(size: 11, weight: .regular))
                         .foregroundColor(Color.white.opacity(0.62))
                         .fixedSize(horizontal: false, vertical: true)
@@ -237,26 +237,37 @@ struct MediaSettingsTab: View {
 
     private func revealCompanionExtension(folderName: String) {
         let fm = FileManager.default
-        let relativePath = "CompanionExtension/\(folderName)"
+        let workspaceRelativePath: String
+        switch folderName {
+        case "ytmusic-bridge":
+            workspaceRelativePath = "extensions/chrome"
+        case "ytmusic-bridge-firefox":
+            workspaceRelativePath = "extensions/firefox"
+        default:
+            workspaceRelativePath = "extensions/\(folderName)"
+        }
+        let legacyRelativePath = "CompanionExtension/\(folderName)"
 
         var candidateURLs: [URL] = []
 
         if let resourceURL = Bundle.main.resourceURL {
             candidateURLs.append(resourceURL.appendingPathComponent(folderName, isDirectory: true))
-            candidateURLs.append(resourceURL.appendingPathComponent(relativePath, isDirectory: true))
+            candidateURLs.append(resourceURL.appendingPathComponent(legacyRelativePath, isDirectory: true))
         }
 
         var walkURL = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
-        for _ in 0..<5 {
-            candidateURLs.append(walkURL.appendingPathComponent(relativePath, isDirectory: true))
+        for _ in 0..<6 {
+            candidateURLs.append(walkURL.appendingPathComponent(workspaceRelativePath, isDirectory: true))
+            candidateURLs.append(walkURL.appendingPathComponent(legacyRelativePath, isDirectory: true))
             let parent = walkURL.deletingLastPathComponent()
             if parent.path == walkURL.path { break }
             walkURL = parent
         }
 
         var walkBundle = Bundle.main.bundleURL.deletingLastPathComponent()
-        for _ in 0..<5 {
-            candidateURLs.append(walkBundle.appendingPathComponent(relativePath, isDirectory: true))
+        for _ in 0..<7 {
+            candidateURLs.append(walkBundle.appendingPathComponent(workspaceRelativePath, isDirectory: true))
+            candidateURLs.append(walkBundle.appendingPathComponent(legacyRelativePath, isDirectory: true))
             let parent = walkBundle.deletingLastPathComponent()
             if parent.path == walkBundle.path { break }
             walkBundle = parent
@@ -268,8 +279,8 @@ struct MediaSettingsTab: View {
         } else {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
-            pasteboard.setString(relativePath, forType: .string)
-            extensionNote = "Extension folder not found at default locations. Copied '\(relativePath)' to clipboard."
+            pasteboard.setString(workspaceRelativePath, forType: .string)
+            extensionNote = "Extension folder not found at default locations. Copied '\(workspaceRelativePath)' to clipboard."
         }
     }
 

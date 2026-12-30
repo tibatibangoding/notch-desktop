@@ -872,16 +872,25 @@ final class MediaTests: XCTestCase {
     }
 
     func testFirefoxCompanionExtensionAMOManifestInvariants() throws {
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let extDir = repoRoot
-            .appendingPathComponent("CompanionExtension", isDirectory: true)
-            .appendingPathComponent("ytmusic-bridge-firefox", isDirectory: true)
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let macosRoot = testFileURL
+            .deletingLastPathComponent() // TibaTibaNotchTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+        let desktopRoot = macosRoot.deletingLastPathComponent() // desktop
+        let workspaceRoot = desktopRoot.deletingLastPathComponent() // tibatibanotch workspace
 
-        guard FileManager.default.fileExists(atPath: extDir.path) else {
-            throw XCTSkip("CompanionExtension/ytmusic-bridge-firefox not reachable from test sandbox at \(extDir.path)")
+        let candidateDirs = [
+            workspaceRoot
+                .appendingPathComponent("extensions", isDirectory: true)
+                .appendingPathComponent("firefox", isDirectory: true),
+            desktopRoot
+                .appendingPathComponent("CompanionExtension", isDirectory: true)
+                .appendingPathComponent("ytmusic-bridge-firefox", isDirectory: true)
+        ]
+
+        guard let extDir = candidateDirs.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw XCTSkip("Firefox companion extension repo not present alongside notch-desktop")
         }
 
         let manifestURL = extDir.appendingPathComponent("manifest.json")

@@ -65,6 +65,31 @@ for ARCH in arm64 x86_64; do
   fi
 done
 
+# Optionally bundle companion browser extensions from sibling workspace repo (../extensions/).
+WORKSPACE_EXT_DIR="$(cd "$PWD/../.." && pwd)/extensions"
+BUNDLED_EXTS=0
+if [[ -d "$WORKSPACE_EXT_DIR" ]]; then
+  if [[ -f "$WORKSPACE_EXT_DIR/chrome/manifest.json" ]]; then
+    echo "==> Bundling Chrome extension from $WORKSPACE_EXT_DIR/chrome..."
+    rm -rf "$APP_BUNDLE/Contents/Resources/ytmusic-bridge"
+    mkdir -p "$APP_BUNDLE/Contents/Resources/ytmusic-bridge"
+    rsync -a --exclude=".git" --exclude=".git*" --exclude="scripts" --exclude="build" --exclude="dist" --exclude="README.md" --exclude=".DS_Store" \
+      "$WORKSPACE_EXT_DIR/chrome/" "$APP_BUNDLE/Contents/Resources/ytmusic-bridge/"
+    BUNDLED_EXTS=1
+  fi
+  if [[ -f "$WORKSPACE_EXT_DIR/firefox/manifest.json" ]]; then
+    echo "==> Bundling Firefox/Zen extension from $WORKSPACE_EXT_DIR/firefox..."
+    rm -rf "$APP_BUNDLE/Contents/Resources/ytmusic-bridge-firefox"
+    mkdir -p "$APP_BUNDLE/Contents/Resources/ytmusic-bridge-firefox"
+    rsync -a --exclude=".git" --exclude=".git*" --exclude="scripts" --exclude="build" --exclude="dist" --exclude="web-ext-artifacts" --exclude="README.md" --exclude="AMO_PUBLISHING.md" --exclude=".DS_Store" \
+      "$WORKSPACE_EXT_DIR/firefox/" "$APP_BUNDLE/Contents/Resources/ytmusic-bridge-firefox/"
+    BUNDLED_EXTS=1
+  fi
+fi
+if [[ "$BUNDLED_EXTS" -eq 1 ]]; then
+  codesign --force --sign - "$APP_BUNDLE" >/dev/null
+fi
+
 touch "$APP_BUNDLE"
 "$LSREGISTER" -f "$APP_BUNDLE" 2>/dev/null || true
 

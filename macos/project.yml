@@ -22,12 +22,6 @@ targets:
       - path: Resources/Hooks
         type: folder
         buildPhase: resources
-      - path: CompanionExtension/ytmusic-bridge
-        type: folder
-        buildPhase: resources
-      - path: CompanionExtension/ytmusic-bridge-firefox
-        type: folder
-        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tibatibangoding.tibatibanotch

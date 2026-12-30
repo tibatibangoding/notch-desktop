@@ -1,0 +1,15 @@
+# Linux build & IDE artifacts
+target/
+build/
+dist/
+out/
+meson-build/
+CMakeCache.txt
+CMakeFiles/
+*.o
+*.so
+*.AppImage
+*.flatpak
+*.deb
+*.rpm
+*.log

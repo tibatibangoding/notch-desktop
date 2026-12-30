@@ -1,0 +1,15 @@
+# Windows build & IDE artifacts
+bin/
+obj/
+target/
+out/
+build/
+.vs/
+*.user
+*.suo
+*.pdb
+*.exe
+*.msi
+*.msix
+*.appx
+*.log

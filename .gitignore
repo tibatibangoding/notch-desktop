@@ -6,7 +6,7 @@ Icon
 ._*
 
 # Xcode & XcodeGen (generated project)
-TibaTibaNotch.xcodeproj/
+*.xcodeproj/
 DerivedData/
 build/
 *.xcuserstate
@@ -37,6 +37,21 @@ Packages/
 Package.pins
 Package.resolved
 .swiftpm/
+
+# Windows & Linux build outputs
+target/
+bin/
+obj/
+dist/
+out/
+.vs/
+*.exe
+*.msi
+*.msix
+*.AppImage
+*.flatpak
+*.deb
+*.rpm
 
 # Secrets / Local Env
 .env
