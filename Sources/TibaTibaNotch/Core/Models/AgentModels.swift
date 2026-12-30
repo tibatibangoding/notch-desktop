@@ -53,6 +53,21 @@ public enum AgentKind: String, CaseIterable, Codable, Sendable, Identifiable, Ha
             return "bolt.horizontal.fill"
         }
     }
+
+    public var assetIconName: String {
+        switch self {
+        case .claudeCode:
+            return "ClaudeLogo"
+        case .codex:
+            return "CodexLogo"
+        case .antigravity:
+            return "AntigravityLogo"
+        case .opencode:
+            return "OpenCodeLogo"
+        case .hermes:
+            return "HermesLogo"
+        }
+    }
 }
 
 public enum AgentInteractionType: String, CaseIterable, Codable, Sendable {

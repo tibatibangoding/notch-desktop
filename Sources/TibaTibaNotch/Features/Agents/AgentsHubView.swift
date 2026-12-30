@@ -98,7 +98,7 @@ public struct AgentsHubView: View {
                     filterChip(
                         title: "All",
                         count: totalCount,
-                        accentHex: nil,
+                        agent: nil,
                         isSelected: queueManager.selectedAgentFilter == nil
                     ) {
                         withAnimation(NotchTheme.springAnimation) {
@@ -112,7 +112,7 @@ public struct AgentsHubView: View {
                             filterChip(
                                 title: shortName(for: agent),
                                 count: count,
-                                accentHex: agent.accentHex,
+                                agent: agent,
                                 isSelected: queueManager.selectedAgentFilter == agent
                             ) {
                                 withAnimation(NotchTheme.springAnimation) {
@@ -151,16 +151,14 @@ public struct AgentsHubView: View {
     private func filterChip(
         title: String,
         count: Int,
-        accentHex: String?,
+        agent: AgentKind?,
         isSelected: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                if let hex = accentHex {
-                    Circle()
-                        .fill(Color(hex: hex))
-                        .frame(width: 6, height: 6)
+                if let agent = agent {
+                    AgentSourceIcon(agent: agent, size: 11)
                 }
 
                 Text(title)
@@ -240,9 +238,7 @@ public struct AgentsHubView: View {
     private func requestHeader(for request: AgentRequest) -> some View {
         HStack(spacing: 6) {
             HStack(spacing: 4) {
-                Image(systemName: request.agent.iconName)
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(Color(hex: request.agent.accentHex))
+                AgentSourceIcon(agent: request.agent, size: 12)
                 Text(request.agent.displayName)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(NotchTheme.primaryText)

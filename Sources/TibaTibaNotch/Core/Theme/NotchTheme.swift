@@ -71,6 +71,16 @@ public extension Color {
 
         self.init(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
     }
+
+    func toHexString(fallback: String = "#FFFFFF") -> String {
+        guard let srgb = NSColor(self).usingColorSpace(.sRGB) else {
+            return fallback
+        }
+        let r = Int((max(0, min(1, srgb.redComponent)) * 255).rounded())
+        let g = Int((max(0, min(1, srgb.greenComponent)) * 255).rounded())
+        let b = Int((max(0, min(1, srgb.blueComponent)) * 255).rounded())
+        return String(format: "#%02X%02X%02X", r, g, b)
+    }
 }
 
 private func makeNotchPath(
@@ -245,6 +255,24 @@ public struct MediaSourceIcon: View {
 
     public var body: some View {
         Image(source.assetIconName)
+            .renderingMode(.original)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
+    }
+}
+
+public struct AgentSourceIcon: View {
+    public let agent: AgentKind
+    public let size: CGFloat
+
+    public init(agent: AgentKind, size: CGFloat = 16) {
+        self.agent = agent
+        self.size = size
+    }
+
+    public var body: some View {
+        Image(agent.assetIconName)
             .renderingMode(.original)
             .resizable()
             .aspectRatio(contentMode: .fit)
