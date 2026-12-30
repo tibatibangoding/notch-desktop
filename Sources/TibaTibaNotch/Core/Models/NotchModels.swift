@@ -6,7 +6,6 @@ public enum NotchState: Equatable, Sendable, CaseIterable {
     case compactPill
     case expandedStandard
     case expandedDiscord
-    case dropZone
 
     public var referenceSize: CGSize {
         switch self {
@@ -18,8 +17,6 @@ public enum NotchState: Equatable, Sendable, CaseIterable {
             return CGSize(width: 540, height: 240)
         case .expandedDiscord:
             return CGSize(width: 1140, height: 600)
-        case .dropZone:
-            return CGSize(width: 420, height: 150)
         }
     }
 
@@ -27,7 +24,7 @@ public enum NotchState: Equatable, Sendable, CaseIterable {
         switch self {
         case .expandedStandard, .expandedDiscord:
             return true
-        case .idle, .compactPill, .dropZone:
+        case .idle, .compactPill:
             return false
         }
     }
@@ -37,7 +34,6 @@ public enum NotchTab: String, CaseIterable, Identifiable, Codable, Sendable {
     case agents
     case media
     case discord
-    case converter
 
     public var id: String { rawValue }
 
@@ -49,8 +45,6 @@ public enum NotchTab: String, CaseIterable, Identifiable, Codable, Sendable {
             return "Media"
         case .discord:
             return "Discord"
-        case .converter:
-            return "Convert"
         }
     }
 
@@ -62,8 +56,6 @@ public enum NotchTab: String, CaseIterable, Identifiable, Codable, Sendable {
             return "music.note"
         case .discord:
             return "bubble.left.and.bubble.right.fill"
-        case .converter:
-            return "arrow.triangle.2.circlepath"
         }
     }
 }

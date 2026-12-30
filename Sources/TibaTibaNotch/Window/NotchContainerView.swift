@@ -1,22 +1,18 @@
 import AppKit
 import ImageIO
 import SwiftUI
-import UniformTypeIdentifiers
 
 public struct NotchContainerView<
     AgentsContent: View,
     MediaContent: View,
-    DiscordContent: View,
-    ConverterContent: View
+    DiscordContent: View
 >: View {
     @ObservedObject var appState: AppState
 
     private let agentsContent: AgentsContent
     private let mediaContent: MediaContent
     private let discordContent: DiscordContent
-    private let converterContent: ConverterContent
 
-    @State private var isDropTargeted: Bool = false
     @State private var isHoveringCompactClose: Bool = false
     @State private var isHoveringSettings: Bool = false
     @State private var isHoveringIdle: Bool = false
@@ -27,14 +23,12 @@ public struct NotchContainerView<
         appState: AppState,
         @ViewBuilder agents: () -> AgentsContent,
         @ViewBuilder media: () -> MediaContent,
-        @ViewBuilder discord: () -> DiscordContent,
-        @ViewBuilder converter: () -> ConverterContent
+        @ViewBuilder discord: () -> DiscordContent
     ) {
         self.appState = appState
         self.agentsContent = agents()
         self.mediaContent = media()
         self.discordContent = discord()
-        self.converterContent = converter()
     }
 
     private var currentShape: NotchShape {
@@ -44,8 +38,6 @@ public struct NotchContainerView<
         case .compactPill:
             return NotchShape(topCornerRadius: NotchTheme.topEarRadius, bottomCornerRadius: 14)
         case .expandedStandard, .expandedDiscord:
-            return NotchShape(topCornerRadius: NotchTheme.topEarRadius, bottomCornerRadius: NotchTheme.bottomCornerRadius)
-        case .dropZone:
             return NotchShape(topCornerRadius: NotchTheme.topEarRadius, bottomCornerRadius: NotchTheme.bottomCornerRadius)
         }
     }
@@ -58,15 +50,10 @@ public struct NotchContainerView<
             return NotchOutlineShape(topCornerRadius: NotchTheme.topEarRadius, bottomCornerRadius: 14)
         case .expandedStandard, .expandedDiscord:
             return NotchOutlineShape(topCornerRadius: NotchTheme.topEarRadius, bottomCornerRadius: NotchTheme.bottomCornerRadius)
-        case .dropZone:
-            return NotchOutlineShape(topCornerRadius: NotchTheme.topEarRadius, bottomCornerRadius: NotchTheme.bottomCornerRadius)
         }
     }
 
     private var outlineStrokeColor: Color {
-        if appState.notchState == .dropZone {
-            return NotchTheme.accentBlue.opacity(isDropTargeted ? 0.55 : 0.30)
-        }
         if appState.notchState == .idle && appState.hasPhysicalNotch {
             return Color.white.opacity(0.14)
         }
@@ -110,10 +97,6 @@ public struct NotchContainerView<
 
         case .expandedStandard, .expandedDiscord:
             expandedView
-                .transition(.opacity)
-
-        case .dropZone:
-            dropZoneView
                 .transition(.opacity)
         }
     }
@@ -758,7 +741,7 @@ public struct NotchContainerView<
                 return .dot(Color.white.opacity(0.75))
             }
             return nil
-        case .media, .converter:
+        case .media:
             return nil
         }
     }
@@ -772,48 +755,6 @@ public struct NotchContainerView<
             mediaContent
         case .discord:
             discordContent
-        case .converter:
-            converterContent
-        }
-    }
-
-    // MARK: - Drop Zone State
-
-    private var dropZoneView: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "arrow.down.doc.fill")
-                .font(.system(size: 24, weight: .medium))
-                .foregroundColor(NotchTheme.accentBlue)
-                .scaleEffect(isDropTargeted ? 1.08 : 1.0)
-
-            VStack(spacing: 2) {
-                Text("Drop files to convert")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(NotchTheme.primaryText)
-
-                Text("Video, audio, images, documents & archives")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundColor(NotchTheme.secondaryText)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(NotchTheme.accentBlue.opacity(isDropTargeted ? 0.16 : 0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(
-                    NotchTheme.accentBlue.opacity(isDropTargeted ? 0.95 : 0.60),
-                    style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
-                )
-        )
-        .padding(.horizontal, 16)
-        .padding(.top, (appState.hasPhysicalNotch ? appState.physicalNotchHeight : 0) + 12)
-        .padding(.bottom, 14)
-        .animation(.easeInOut(duration: 0.16), value: isDropTargeted)
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handleDropProviders(providers)
         }
     }
 
@@ -842,37 +783,6 @@ public struct NotchContainerView<
             return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         }
         return NSImage(data: data)
-    }
-
-    private func handleDropProviders(_ providers: [NSItemProvider]) -> Bool {
-        let typeIdentifier = UTType.fileURL.identifier
-        let fileProviders = providers.filter {
-            $0.hasItemConformingToTypeIdentifier(typeIdentifier)
-        }
-        guard !fileProviders.isEmpty else { return false }
-
-        let group = DispatchGroup()
-        let collectedBox = URLCollector()
-
-        for provider in fileProviders {
-            group.enter()
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                if let url = DropURLParser.extractFileURL(from: item) {
-                    collectedBox.append(url)
-                }
-                group.leave()
-            }
-        }
-
-        group.notify(queue: .main) {
-            let urls = collectedBox.snapshot()
-            if !urls.isEmpty {
-                Task { @MainActor in
-                    appState.handleDroppedFiles(urls)
-                }
-            }
-        }
-        return true
     }
 }
 
@@ -941,22 +851,5 @@ private struct AudioWaveIndicatorView: View {
         let harmonic = sin(Double(step) * 0.47 - Double(index) * 1.45) * 0.35
         let normalized = min(max((primary + harmonic + 1.35) / 2.7, 0.0), 1.0)
         return idleScale + CGFloat(normalized) * (1.0 - idleScale)
-    }
-}
-
-private final class URLCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var urls: [URL] = []
-
-    func append(_ url: URL) {
-        lock.lock()
-        urls.append(url)
-        lock.unlock()
-    }
-
-    func snapshot() -> [URL] {
-        lock.lock()
-        defer { lock.unlock() }
-        return urls
     }
 }

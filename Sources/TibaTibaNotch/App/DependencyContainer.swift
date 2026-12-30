@@ -13,7 +13,6 @@ public final class DependencyContainer {
     public let mediaManager: MediaControllerManager
     public let discordWebManager: DiscordWebViewManager
     public let discordManager: DiscordRPCManager
-    public let converterManager: ConverterManager
     public let updateChecker: UpdateCheckerService
     public let notchWindowController: NotchWindowController
     public let settingsWindowController: SettingsWindowController
@@ -53,7 +52,6 @@ public final class DependencyContainer {
             settingsStore: resolvedSettingsStore
         )
         discordWeb.attachDesktopVoiceRPC(discord)
-        let converter = ConverterManager(settingsStore: resolvedSettingsStore)
         let updates = UpdateCheckerService()
 
         var openDiscordSettings: (() -> Void)? = nil
@@ -78,9 +76,6 @@ public final class DependencyContainer {
                         openDiscordSettings?()
                     }
                 )
-            },
-            converter: {
-                ConverterView(manager: converter)
             }
         )
 
@@ -97,7 +92,6 @@ public final class DependencyContainer {
             mediaManager: media,
             discordWebManager: discordWeb,
             discordManager: discord,
-            converterManager: converter,
             updateChecker: updates
         )
 
@@ -110,7 +104,6 @@ public final class DependencyContainer {
         self.mediaManager = media
         self.discordWebManager = discordWeb
         self.discordManager = discord
-        self.converterManager = converter
         self.updateChecker = updates
         self.notchWindowController = notchController
         self.settingsWindowController = settingsController
@@ -139,7 +132,6 @@ public final class DependencyContainer {
         bindHookServerHandlers()
         agentQueueManager.startServer()
         mediaManager.start()
-        converterManager.refreshBinaryStatuses()
         notchWindowController.showNotch()
     }
 
@@ -151,7 +143,6 @@ public final class DependencyContainer {
 
         globalHotkeyManager.unregister()
         mediaManager.stop()
-        converterManager.shutdown()
         discordWebManager.teardown()
         discordManager.teardown()
         notchWindowController.teardown()
@@ -173,12 +164,6 @@ public final class DependencyContainer {
     private func wireCallbacks() {
         appState.onOpenSettings = { [weak self] in
             self?.settingsWindowController.showWindow()
-        }
-
-        appState.onDroppedFileURLs = { [weak self] urls in
-            guard let self = self else { return }
-            self.converterManager.stageFiles(urls)
-            self.appState.expand(to: .converter)
         }
 
         globalHotkeyManager.onTrigger = { [weak self] in

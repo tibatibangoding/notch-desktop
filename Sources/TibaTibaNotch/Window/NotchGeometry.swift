@@ -33,7 +33,6 @@ public struct NotchScreenMetrics: Equatable, Sendable {
 public enum NotchGeometry {
     public static let virtualNotchWidth: CGFloat = 200
     public static let virtualNotchHeight: CGFloat = 32
-    public static let dropZoneTriggerHeight: CGFloat = 90
     public static let screenNumberKey = NSDeviceDescriptionKey("NSScreenNumber")
 
     public static func metrics(
@@ -104,7 +103,7 @@ public enum NotchGeometry {
             case .compactPill:
                 width = max(metrics.notchWidth + 240, ref.width)
                 height = max(metrics.notchHeight, ref.height)
-            case .expandedStandard, .expandedDiscord, .dropZone:
+            case .expandedStandard, .expandedDiscord:
                 width = max(metrics.notchWidth + 80, ref.width)
                 height = ref.height + metrics.notchHeight
             }
@@ -166,15 +165,6 @@ public enum NotchGeometry {
             }
             return primaryScreen(in: screens)
         }
-    }
-
-    public static func dropTriggerZone(metrics: NotchScreenMetrics) -> NSRect {
-        let desiredWidth = max(metrics.notchWidth + 160, 360)
-        let width = min(desiredWidth, metrics.screenFrame.width)
-        let height = min(dropZoneTriggerHeight, metrics.screenFrame.height)
-        let x = round(metrics.screenFrame.midX - width / 2.0)
-        let y = metrics.screenFrame.maxY - height
-        return NSRect(x: x, y: y, width: width, height: height)
     }
 
     public nonisolated static func isFullscreenActive(

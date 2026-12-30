@@ -9,7 +9,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private let mediaManager: MediaControllerManager
     private let discordWebManager: DiscordWebViewManager
     private let discordManager: DiscordRPCManager
-    private let converterManager: ConverterManager
     private let updateChecker: UpdateCheckerService
     private let navigation = SettingsNavigationModel()
 
@@ -20,7 +19,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         mediaManager: MediaControllerManager,
         discordWebManager: DiscordWebViewManager,
         discordManager: DiscordRPCManager,
-        converterManager: ConverterManager,
         updateChecker: UpdateCheckerService
     ) {
         self.settingsStore = settingsStore
@@ -29,7 +27,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.mediaManager = mediaManager
         self.discordWebManager = discordWebManager
         self.discordManager = discordManager
-        self.converterManager = converterManager
         self.updateChecker = updateChecker
         super.init(window: nil)
     }
@@ -92,7 +89,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             mediaManager: mediaManager,
             discordWebManager: discordWebManager,
             discordManager: discordManager,
-            converterManager: converterManager,
             updateChecker: updateChecker
         )
 

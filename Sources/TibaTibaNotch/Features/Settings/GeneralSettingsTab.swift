@@ -273,7 +273,7 @@ struct GeneralSettingsTab: View {
                 settingsStore.applyLaunchAtLogin(settingsStore.settings.launchAtLogin)
             }
         } message: {
-            Text("All preferences across General, Mascot, AI Agents, Media, Discord, Converter, and About will revert to defaults.")
+            Text("All preferences across General, Mascot, AI Agents, Media, Discord, and About will revert to defaults.")
         }
     }
 

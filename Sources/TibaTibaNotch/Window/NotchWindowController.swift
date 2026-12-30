@@ -16,14 +16,12 @@ public final class NotchWindowController: NSWindowController {
 
     private var hoverEnterTask: Task<Void, Never>?
     private var hoverExitTask: Task<Void, Never>?
-    private var dropExitTask: Task<Void, Never>?
     private var fullscreenRefreshTask: Task<Void, Never>?
 
     private var lastScreenIdentifier: String?
     private var cachedScreenFrame: NSRect = .zero
     private var cachedSafeAreaTop: CGFloat = 0
     private var cachedPrimaryScreenHeight: CGFloat = 0
-    private var cachedDropTriggerZone: NSRect = .zero
     private var cachedIsFullscreen: Bool = false
     private var cachedDisplayPreference: DisplayPreference
     private var cachedFullscreenBehavior: FullscreenBehavior
@@ -31,34 +29,16 @@ public final class NotchWindowController: NSWindowController {
     private let monitorState = EventMonitorState()
 
     private var isManuallyHidden: Bool = false
-    private var isDraggingFiles: Bool = false
-    private var baselineDragChangeCount: Int
-    private var mouseDownStartedInsidePanel: Bool = false
-    private var cachedDragChangeCount: Int = -1
-    private var cachedDragHasFileURLs: Bool = false
     private var isTornDown: Bool = false
-
-    public static func shouldActivateFileDropZone(
-        startedInsidePanel: Bool,
-        currentDragChangeCount: Int,
-        baselineDragChangeCount: Int,
-        pasteboardHasFileURLs: Bool
-    ) -> Bool {
-        !startedInsidePanel && currentDragChangeCount != baselineDragChangeCount && pasteboardHasFileURLs
-    }
 
     public static func shouldAutoExpandOnHover(for state: NotchState) -> Bool {
         state == .idle
     }
 
     private static let hoverExitGraceMs: UInt64 = 220
-    private static let dropFinishGraceMs: UInt64 = 180
     private static let fullscreenRefreshDebounceNs: UInt64 = 120_000_000
     private static let mouseMoveThrottleInterval: CFAbsoluteTime = 0.035
-    private static let dragCheckThrottleInterval: CFAbsoluteTime = 0.05
     private static let mouseTopBandMargin: CGFloat = 64
-    private static let dragTopBandMargin: CGFloat = 40
-    private static let legacyFilenamesPasteboardType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
 
     public init(
         appState: AppState,
@@ -69,7 +49,6 @@ public final class NotchWindowController: NSWindowController {
         self.settingsStore = settingsStore
         self.cachedDisplayPreference = settingsStore.settings.displayPreference
         self.cachedFullscreenBehavior = settingsStore.settings.fullscreenBehavior
-        self.baselineDragChangeCount = NSPasteboard(name: .drag).changeCount
         appState.showIdleMascot = settingsStore.settings.showIdleMascot
         appState.mascotAppearance = settingsStore.settings.mascotAppearance
 
@@ -190,8 +169,6 @@ public final class NotchWindowController: NSWindowController {
         syncMonitorState()
 
         cancelHoverTasks()
-        dropExitTask?.cancel()
-        dropExitTask = nil
         fullscreenRefreshTask?.cancel()
         fullscreenRefreshTask = nil
 
@@ -417,21 +394,17 @@ public final class NotchWindowController: NSWindowController {
         cachedPrimaryScreenHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
             ?? NSScreen.screens.first?.frame.height
             ?? metrics.screenFrame.height
-        cachedDropTriggerZone = NotchGeometry.dropTriggerZone(metrics: metrics)
         syncMonitorState()
     }
 
     private func syncMonitorState() {
         monitorState.update(
             isExpanded: appState.notchState.isExpanded,
-            isDropZone: appState.notchState == .dropZone,
-            isDraggingFiles: isDraggingFiles,
             hasHoverEnterTask: hoverEnterTask != nil,
             tracksMouseScreen: cachedDisplayPreference == .mouseScreen,
             isManuallyHidden: isManuallyHidden,
             isTornDown: isTornDown,
-            cachedScreenFrame: cachedScreenFrame,
-            dropMinY: cachedDropTriggerZone.minY
+            cachedScreenFrame: cachedScreenFrame
         )
     }
 
@@ -502,7 +475,7 @@ public final class NotchWindowController: NSWindowController {
         case .show:
             return false
         case .compactOnly:
-            return appState.notchState != .compactPill && appState.notchState != .dropZone
+            return appState.notchState != .compactPill
         case .hide:
             return true
         }
@@ -576,9 +549,7 @@ public final class NotchWindowController: NSWindowController {
     private func installEventMonitors() {
         let monitorState = self.monitorState
         let moveThrottle = Self.mouseMoveThrottleInterval
-        let dragThrottle = Self.dragCheckThrottleInterval
         let moveMargin = Self.mouseTopBandMargin
-        let dragMargin = Self.dragTopBandMargin
 
         if let moveGlobal = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] _ in
             let now = CFAbsoluteTimeGetCurrent()
@@ -628,54 +599,20 @@ public final class NotchWindowController: NSWindowController {
         }
 
         let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
-        if let clickGlobal = NSEvent.addGlobalMonitorForEvents(matching: clickMask, handler: { [weak self] event in
+        if let clickGlobal = NSEvent.addGlobalMonitorForEvents(matching: clickMask, handler: { [weak self] _ in
             guard monitorState.shouldDispatchGlobalInteraction() else { return }
-            let isLeftMouseDown = event.type == .leftMouseDown
             Task { @MainActor [weak self] in
-                self?.handleMouseDown(isLeftMouseDown: isLeftMouseDown)
+                self?.handleMouseDown()
             }
         }) {
             globalMonitors.append(clickGlobal)
         }
 
         if let clickLocal = NSEvent.addLocalMonitorForEvents(matching: clickMask, handler: { [weak self] event in
-            self?.handleMouseDown(isLeftMouseDown: event.type == .leftMouseDown)
+            self?.handleMouseDown()
             return event
         }) {
             localMonitors.append(clickLocal)
-        }
-
-        if let dragGlobal = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged], handler: { [weak self] _ in
-            let now = CFAbsoluteTimeGetCurrent()
-            guard monitorState.shouldDispatchMouseDrag(
-                now: now,
-                throttleInterval: dragThrottle,
-                topBandMargin: dragMargin,
-                mouseLocation: NSEvent.mouseLocation
-            ) else {
-                return
-            }
-            Task { @MainActor [weak self] in
-                self?.handleLeftMouseDragged()
-            }
-        }) {
-            globalMonitors.append(dragGlobal)
-        }
-
-        if let upGlobal = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp], handler: { [weak self] _ in
-            guard monitorState.shouldDispatchGlobalInteraction() else { return }
-            Task { @MainActor [weak self] in
-                self?.handleLeftMouseUp()
-            }
-        }) {
-            globalMonitors.append(upGlobal)
-        }
-
-        if let upLocal = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp], handler: { [weak self] event in
-            self?.handleLeftMouseUp()
-            return event
-        }) {
-            localMonitors.append(upLocal)
         }
     }
 
@@ -698,7 +635,6 @@ public final class NotchWindowController: NSWindowController {
             }
         }
 
-        guard !isDraggingFiles, appState.notchState != .dropZone else { return }
         guard cachedScreenFrame != .zero else { return }
 
         if isFullscreenSuppressed() {
@@ -730,7 +666,6 @@ public final class NotchWindowController: NSWindowController {
                     self.syncMonitorState()
                     guard !self.isTornDown,
                           !self.isManuallyHidden,
-                          !self.isDraggingFiles,
                           Self.shouldAutoExpandOnHover(for: self.appState.notchState),
                           !self.isFullscreenSuppressed(),
                           self.isMouseInsideActiveHitRect(NSEvent.mouseLocation) else {
@@ -756,7 +691,6 @@ public final class NotchWindowController: NSWindowController {
                     guard !self.isTornDown,
                           self.appState.notchState.isExpanded,
                           !self.appState.isTextInputActive,
-                          !self.isDraggingFiles,
                           !self.isMouseInsideActiveHitRect(NSEvent.mouseLocation) else {
                         return
                     }
@@ -766,19 +700,10 @@ public final class NotchWindowController: NSWindowController {
         }
     }
 
-    private func handleMouseDown(isLeftMouseDown: Bool) {
+    private func handleMouseDown() {
         guard !isTornDown else { return }
         let mouseLocation = NSEvent.mouseLocation
         let startedInsidePanel = panel.isVisible && panel.frame.contains(mouseLocation)
-
-        if isLeftMouseDown {
-            baselineDragChangeCount = NSPasteboard(name: .drag).changeCount
-            mouseDownStartedInsidePanel = startedInsidePanel
-            if isDraggingFiles {
-                isDraggingFiles = false
-                syncMonitorState()
-            }
-        }
 
         if !startedInsidePanel {
             if hoverEnterTask != nil {
@@ -797,110 +722,6 @@ public final class NotchWindowController: NSWindowController {
                 appState.collapse()
             }
         }
-    }
-
-    private func handleLeftMouseDragged() {
-        guard !isTornDown, !isManuallyHidden else { return }
-
-        let mouseLocation = NSEvent.mouseLocation
-        if cachedDisplayPreference == .mouseScreen {
-            if cachedScreenFrame == .zero || !Self.containsPointInclusively(cachedScreenFrame, mouseLocation) {
-                if let targetScreen = currentTargetScreen() {
-                    let targetID = NotchGeometry.screenIdentifier(for: targetScreen)
-                    if targetID != lastScreenIdentifier {
-                        updateVisibilityAndPosition(animated: false)
-                        scheduleFullscreenRefresh(immediate: true)
-                    } else {
-                        let metrics = NotchGeometry.metrics(for: targetScreen)
-                        updateCachedScreenMetrics(from: metrics)
-                    }
-                }
-            }
-        }
-
-        if !isDraggingFiles && appState.notchState != .dropZone &&
-            cachedDropTriggerZone != .zero &&
-            mouseLocation.y < cachedDropTriggerZone.minY - Self.dragTopBandMargin {
-            return
-        }
-
-        if !isDraggingFiles && appState.notchState != .dropZone {
-            let pasteboard = NSPasteboard(name: .drag)
-            let currentChangeCount = pasteboard.changeCount
-            let shouldCheckContents = !mouseDownStartedInsidePanel && currentChangeCount != baselineDragChangeCount
-            let hasFileURLs = shouldCheckContents
-                ? dragPasteboardHasFileURLs(pasteboard: pasteboard, changeCount: currentChangeCount)
-                : false
-            guard Self.shouldActivateFileDropZone(
-                startedInsidePanel: mouseDownStartedInsidePanel,
-                currentDragChangeCount: currentChangeCount,
-                baselineDragChangeCount: baselineDragChangeCount,
-                pasteboardHasFileURLs: hasFileURLs
-            ) else {
-                return
-            }
-        }
-        guard cachedScreenFrame != .zero else { return }
-
-        if cachedIsFullscreen && cachedFullscreenBehavior == .hide {
-            return
-        }
-
-        if !isDraggingFiles {
-            isDraggingFiles = true
-            syncMonitorState()
-        }
-        dropExitTask?.cancel()
-        dropExitTask = nil
-
-        let triggerZone = cachedDropTriggerZone
-        let insideDropArea = triggerZone.contains(mouseLocation) ||
-            (appState.notchState == .dropZone && panel.frame.insetBy(dx: -24, dy: -24).contains(mouseLocation))
-
-        if insideDropArea {
-            cancelHoverTasks()
-            if appState.notchState != .dropZone {
-                appState.enterDropZone()
-            }
-        } else if appState.notchState == .dropZone {
-            appState.exitDropZone()
-        }
-    }
-
-    private func handleLeftMouseUp() {
-        guard !isTornDown else { return }
-        let wasDragging = isDraggingFiles
-        isDraggingFiles = false
-        baselineDragChangeCount = NSPasteboard(name: .drag).changeCount
-        mouseDownStartedInsidePanel = false
-        syncMonitorState()
-
-        guard wasDragging || appState.notchState == .dropZone else { return }
-        dropExitTask?.cancel()
-        dropExitTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: Self.dropFinishGraceMs * 1_000_000)
-            guard !Task.isCancelled, let self = self else { return }
-            self.dropExitTask = nil
-            if self.appState.notchState == .dropZone {
-                self.appState.exitDropZone()
-            }
-        }
-    }
-
-    private func dragPasteboardHasFileURLs(pasteboard: NSPasteboard, changeCount: Int) -> Bool {
-        if changeCount == cachedDragChangeCount {
-            return cachedDragHasFileURLs
-        }
-
-        cachedDragChangeCount = changeCount
-        let types = pasteboard.types ?? []
-        let hasFileType = types.contains(.fileURL) || types.contains(Self.legacyFilenamesPasteboardType)
-        let canReadFileURL = pasteboard.canReadObject(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        )
-        cachedDragHasFileURLs = hasFileType || canReadFileURL
-        return cachedDragHasFileURLs
     }
 
     private func isMouseInsideActiveHitRect(_ point: NSPoint) -> Bool {
@@ -948,39 +769,29 @@ private enum MoveDispatchDecision {
 private final class EventMonitorState: @unchecked Sendable {
     private let lock = NSLock()
     private var lastMoveTime: CFAbsoluteTime = 0
-    private var lastDragTime: CFAbsoluteTime = 0
     private var trailingMoveScheduled: Bool = false
     private var isExpanded: Bool = false
-    private var isDropZone: Bool = false
-    private var isDraggingFiles: Bool = false
     private var hasHoverEnterTask: Bool = false
     private var tracksMouseScreen: Bool = false
     private var isManuallyHidden: Bool = false
     private var isTornDown: Bool = false
     private var cachedScreenFrame: NSRect = .zero
-    private var dropMinY: CGFloat = 0
 
     func update(
         isExpanded: Bool,
-        isDropZone: Bool,
-        isDraggingFiles: Bool,
         hasHoverEnterTask: Bool,
         tracksMouseScreen: Bool,
         isManuallyHidden: Bool,
         isTornDown: Bool,
-        cachedScreenFrame: NSRect,
-        dropMinY: CGFloat
+        cachedScreenFrame: NSRect
     ) {
         lock.lock()
         self.isExpanded = isExpanded
-        self.isDropZone = isDropZone
-        self.isDraggingFiles = isDraggingFiles
         self.hasHoverEnterTask = hasHoverEnterTask
         self.tracksMouseScreen = tracksMouseScreen
         self.isManuallyHidden = isManuallyHidden
         self.isTornDown = isTornDown
         self.cachedScreenFrame = cachedScreenFrame
-        self.dropMinY = dropMinY
         lock.unlock()
     }
 
@@ -1052,30 +863,7 @@ private final class EventMonitorState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !isTornDown else { return false }
-        return isExpanded || isDropZone || isDraggingFiles
-    }
-
-    func shouldDispatchMouseDrag(
-        now: CFAbsoluteTime,
-        throttleInterval: CFAbsoluteTime,
-        topBandMargin: CGFloat,
-        mouseLocation: NSPoint
-    ) -> Bool {
-        lock.lock()
-        guard !isTornDown, !isManuallyHidden, now - lastDragTime >= throttleInterval else {
-            lock.unlock()
-            return false
-        }
-        let leftCachedScreen = tracksMouseScreen && cachedScreenFrame != .zero && !Self.containsPointInclusively(cachedScreenFrame, mouseLocation)
-        let shouldCheckDragBand = !isDraggingFiles && !isDropZone && !leftCachedScreen && dropMinY > 0
-        let thresholdY = dropMinY - topBandMargin
-        lastDragTime = now
-        lock.unlock()
-
-        if shouldCheckDragBand && mouseLocation.y < thresholdY {
-            return false
-        }
-        return true
+        return isExpanded
     }
 
     private static func containsPointInclusively(_ rect: NSRect, _ point: NSPoint) -> Bool {

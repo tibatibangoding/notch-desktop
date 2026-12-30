@@ -8,7 +8,6 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case agents
     case media
     case discord
-    case converter
     case about
 
     public var id: String { rawValue }
@@ -25,8 +24,6 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
             return "Media"
         case .discord:
             return "Discord"
-        case .converter:
-            return "Converter"
         case .about:
             return "About"
         }
@@ -44,8 +41,6 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
             return "music.note"
         case .discord:
             return "bubble.left.and.bubble.right.fill"
-        case .converter:
-            return "arrow.triangle.2.circlepath"
         case .about:
             return "info.circle.fill"
         }
@@ -63,8 +58,6 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
             return Color(hex: "#FA233B")
         case .discord:
             return Color(hex: "#5865F2")
-        case .converter:
-            return NotchTheme.successGreen
         case .about:
             return NotchTheme.accentBlue
         }
@@ -96,7 +89,6 @@ public struct SettingsRootView: View {
     private let mediaManager: MediaControllerManager
     private let discordWebManager: DiscordWebViewManager
     private let discordManager: DiscordRPCManager
-    private let converterManager: ConverterManager
     private let updateChecker: UpdateCheckerService
 
     @State private var hoveredTab: SettingsTab? = nil
@@ -109,7 +101,6 @@ public struct SettingsRootView: View {
         mediaManager: MediaControllerManager,
         discordWebManager: DiscordWebViewManager,
         discordManager: DiscordRPCManager,
-        converterManager: ConverterManager,
         updateChecker: UpdateCheckerService
     ) {
         self.navigation = navigation
@@ -119,7 +110,6 @@ public struct SettingsRootView: View {
         self.mediaManager = mediaManager
         self.discordWebManager = discordWebManager
         self.discordManager = discordManager
-        self.converterManager = converterManager
         self.updateChecker = updateChecker
     }
 
@@ -253,7 +243,7 @@ public struct SettingsRootView: View {
             SidebarMediaStatusDot(mediaManager: mediaManager)
         case .discord:
             SidebarDiscordStatusDot(discordWebManager: discordWebManager)
-        case .general, .mascot, .converter, .about:
+        case .general, .mascot, .about:
             EmptyView()
         }
     }
@@ -293,11 +283,6 @@ public struct SettingsRootView: View {
                             settingsStore: settingsStore,
                             discordWebManager: discordWebManager,
                             discordManager: discordManager
-                        )
-                    case .converter:
-                        ConverterSettingsTab(
-                            settingsStore: settingsStore,
-                            converterManager: converterManager
                         )
                     case .about:
                         AboutSettingsTab(

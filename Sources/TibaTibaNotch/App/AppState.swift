@@ -29,11 +29,9 @@ public final class AppState: ObservableObject {
     }
 
     public var onOpenSettings: (() -> Void)?
-    public var onDroppedFileURLs: (([URL]) -> Void)?
 
     private var alertDismissTask: Task<Void, Never>?
     private var alertAutoDismissSeconds: TimeInterval?
-    private var stateBeforeDropZone: NotchState = .idle
 
     public init() {}
 
@@ -73,7 +71,7 @@ public final class AppState: ObservableObject {
             alertAutoDismissSeconds = nil
         }
 
-        if !notchState.isExpanded && notchState != .dropZone {
+        if !notchState.isExpanded {
             notchState = .compactPill
         }
 
@@ -91,33 +89,12 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func enterDropZone() {
-        if notchState != .dropZone {
-            stateBeforeDropZone = notchState
-            notchState = .dropZone
-        }
-    }
-
-    public func exitDropZone() {
-        guard notchState == .dropZone else { return }
-        if stateBeforeDropZone == .compactPill && compactAlert == nil {
-            notchState = .idle
-        } else {
-            notchState = stateBeforeDropZone
-        }
-    }
-
     public func toggleExpanded() {
         if notchState.isExpanded {
             collapse()
         } else {
             expand()
         }
-    }
-
-    public func handleDroppedFiles(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        onDroppedFileURLs?(urls)
     }
 
     private func scheduleAlertDismiss(after seconds: TimeInterval, for alertID: UUID) {

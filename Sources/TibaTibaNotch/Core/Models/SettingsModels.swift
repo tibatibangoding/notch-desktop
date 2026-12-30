@@ -578,11 +578,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var discordAccessToken: String
     public var discordRefreshToken: String
 
-    // Converter
-    public var converterOutputLocation: ConverterOutputLocation
-    public var defaultQualityPreset: QualityPreset
-    public var customBinaryPaths: [String: String]
-
     // About
     public var appcastURL: String
     public var autoCheckUpdates: Bool
@@ -611,9 +606,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         discordRedirectURI: String = "http://127.0.0.1",
         discordAccessToken: String = "",
         discordRefreshToken: String = "",
-        converterOutputLocation: ConverterOutputLocation = .custom("~/Downloads/TibaTibaNotch"),
-        defaultQualityPreset: QualityPreset = .balanced,
-        customBinaryPaths: [String: String] = AppSettings.defaultCustomBinaryPaths,
         appcastURL: String = "https://tibatibangoding.dev/tibatibanotch/appcast.xml",
         autoCheckUpdates: Bool = true
     ) {
@@ -638,9 +630,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.discordRedirectURI = discordRedirectURI
         self.discordAccessToken = discordAccessToken
         self.discordRefreshToken = discordRefreshToken
-        self.converterOutputLocation = converterOutputLocation
-        self.defaultQualityPreset = defaultQualityPreset
-        self.customBinaryPaths = customBinaryPaths
         self.appcastURL = appcastURL
         self.autoCheckUpdates = autoCheckUpdates
     }
@@ -667,9 +656,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case discordRedirectURI
         case discordAccessToken
         case discordRefreshToken
-        case converterOutputLocation
-        case defaultQualityPreset
-        case customBinaryPaths
         case appcastURL
         case autoCheckUpdates
     }
@@ -699,9 +685,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.discordRedirectURI = try container.decodeIfPresent(String.self, forKey: .discordRedirectURI) ?? defaults.discordRedirectURI
         self.discordAccessToken = try container.decodeIfPresent(String.self, forKey: .discordAccessToken) ?? defaults.discordAccessToken
         self.discordRefreshToken = try container.decodeIfPresent(String.self, forKey: .discordRefreshToken) ?? defaults.discordRefreshToken
-        self.converterOutputLocation = try container.decodeIfPresent(ConverterOutputLocation.self, forKey: .converterOutputLocation) ?? defaults.converterOutputLocation
-        self.defaultQualityPreset = try container.decodeIfPresent(QualityPreset.self, forKey: .defaultQualityPreset) ?? defaults.defaultQualityPreset
-        self.customBinaryPaths = try container.decodeIfPresent([String: String].self, forKey: .customBinaryPaths) ?? defaults.customBinaryPaths
         self.appcastURL = try container.decodeIfPresent(String.self, forKey: .appcastURL) ?? defaults.appcastURL
         self.autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? defaults.autoCheckUpdates
     }
@@ -713,11 +696,4 @@ public struct AppSettings: Codable, Sendable, Equatable {
         }
         return map
     }
-
-    public static let defaultCustomBinaryPaths: [String: String] = [
-        "ffmpeg": "",
-        "pandoc": "",
-        "7zz": "",
-        "magick": ""
-    ]
 }
