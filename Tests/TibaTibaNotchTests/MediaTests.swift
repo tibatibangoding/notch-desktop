@@ -870,6 +870,65 @@ final class MediaTests: XCTestCase {
 
         provider.stopObserving()
     }
+
+    func testFirefoxCompanionExtensionAMOManifestInvariants() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let extDir = repoRoot
+            .appendingPathComponent("CompanionExtension", isDirectory: true)
+            .appendingPathComponent("ytmusic-bridge-firefox", isDirectory: true)
+
+        guard FileManager.default.fileExists(atPath: extDir.path) else {
+            throw XCTSkip("CompanionExtension/ytmusic-bridge-firefox not reachable from test sandbox at \(extDir.path)")
+        }
+
+        let manifestURL = extDir.appendingPathComponent("manifest.json")
+        let manifestData = try Data(contentsOf: manifestURL)
+        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
+
+        XCTAssertEqual(manifest["manifest_version"] as? Int, 2)
+
+        let browserSpecific = try XCTUnwrap(manifest["browser_specific_settings"] as? [String: Any])
+        let gecko = try XCTUnwrap(browserSpecific["gecko"] as? [String: Any])
+        XCTAssertEqual(gecko["id"] as? String, "ytmusic-bridge@tibatibangoding.dev")
+        XCTAssertEqual(gecko["strict_min_version"] as? String, "140.0")
+
+        let dataCollection = try XCTUnwrap(gecko["data_collection_permissions"] as? [String: Any])
+        XCTAssertEqual(dataCollection["required"] as? [String], ["none"])
+
+        let browserAction = try XCTUnwrap(manifest["browser_action"] as? [String: Any])
+        XCTAssertEqual(browserAction["default_popup"] as? String, "popup.html")
+
+        let permissions = Set(manifest["permissions"] as? [String] ?? [])
+        XCTAssertTrue(permissions.contains("storage"))
+        XCTAssertTrue(permissions.contains("https://music.youtube.com/*"))
+        XCTAssertTrue(permissions.contains("http://127.0.0.1/*"))
+
+        let icons = try XCTUnwrap(manifest["icons"] as? [String: String])
+        for size in ["16", "32", "48", "96", "128"] {
+            let iconRel = try XCTUnwrap(icons[size], "Missing icon size \(size)")
+            let iconURL = extDir.appendingPathComponent(iconRel)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: iconURL.path), "Missing icon file \(iconRel)")
+        }
+
+        for asset in ["background.js", "content.js", "popup.js", "popup.html", "popup.css"] {
+            let assetURL = extDir.appendingPathComponent(asset)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: assetURL.path), "Missing extension file \(asset)")
+        }
+
+        let forbiddenPatterns = ["innerHTML", "outerHTML", "insertAdjacentHTML", "eval("]
+        for script in ["background.js", "content.js", "popup.js"] {
+            let scriptText = try String(contentsOf: extDir.appendingPathComponent(script), encoding: .utf8)
+            for pattern in forbiddenPatterns {
+                XCTAssertFalse(
+                    scriptText.contains(pattern),
+                    "Forbidden pattern '\(pattern)' found in \(script)"
+                )
+            }
+        }
+    }
 }
 
 @MainActor
