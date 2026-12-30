@@ -83,16 +83,6 @@ final class SettingsStoreTests: XCTestCase {
         store.settings.discordClientSecret = "super-secret"
         store.settings.discordRedirectURI = "http://127.0.0.1:8080/callback"
 
-        // Converter
-        store.settings.converterOutputLocation = .sameAsSource
-        store.settings.defaultQualityPreset = .webOptimized
-        store.settings.customBinaryPaths = [
-            "ffmpeg": "/opt/homebrew/bin/ffmpeg",
-            "pandoc": "/usr/local/bin/pandoc",
-            "7zz": "/opt/homebrew/bin/7zz",
-            "magick": "/opt/homebrew/bin/magick"
-        ]
-
         // About
         store.settings.appcastURL = "https://example.com/appcast.xml"
         store.settings.autoCheckUpdates = false
@@ -126,11 +116,6 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.settings.discordClientSecret, expected.discordClientSecret)
         XCTAssertEqual(reloaded.settings.discordRedirectURI, expected.discordRedirectURI)
 
-        // Converter
-        XCTAssertEqual(reloaded.settings.converterOutputLocation, expected.converterOutputLocation)
-        XCTAssertEqual(reloaded.settings.defaultQualityPreset, expected.defaultQualityPreset)
-        XCTAssertEqual(reloaded.settings.customBinaryPaths, expected.customBinaryPaths)
-
         // About
         XCTAssertEqual(reloaded.settings.appcastURL, expected.appcastURL)
         XCTAssertEqual(reloaded.settings.autoCheckUpdates, expected.autoCheckUpdates)
@@ -143,7 +128,9 @@ final class SettingsStoreTests: XCTestCase {
           "launchAtLogin": true,
           "hoverDelayMs": 320,
           "discordNotificationLevel": "all",
-          "discordIdleSuspendMinutes": 15
+          "discordIdleSuspendMinutes": 15,
+          "defaultQualityPreset": "lossless",
+          "customBinaryPaths": {"ffmpeg": "/opt/homebrew/bin/ffmpeg"}
         }
         """
         let data = try XCTUnwrap(legacyJSON.data(using: .utf8))
@@ -201,7 +188,6 @@ final class SettingsStoreTests: XCTestCase {
         store.settings.enabledAgents[.hermes] = false
         store.settings.hookServerPort = 9001
         store.settings.autoHideMediaWhenPaused = false
-        store.settings.defaultQualityPreset = .lossless
 
         XCTAssertTrue(store.isAgentEnabled(.claudeCode))
         XCTAssertFalse(store.isAgentEnabled(.codex))

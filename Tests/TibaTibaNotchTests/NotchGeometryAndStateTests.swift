@@ -53,12 +53,6 @@ final class NotchGeometryAndStateTests: XCTestCase {
         XCTAssertEqual(expandedDiscordFrame.height, 637, accuracy: 0.001)
         XCTAssertEqual(expandedDiscordFrame.maxY, 982, accuracy: 0.001)
         XCTAssertEqual(expandedDiscordFrame.midX, screenFrame.midX, accuracy: 0.5)
-
-        let dropZoneFrame = NotchGeometry.panelFrame(for: .dropZone, metrics: metrics)
-        XCTAssertEqual(dropZoneFrame.width, 420, accuracy: 0.001)
-        XCTAssertEqual(dropZoneFrame.height, 187, accuracy: 0.001)
-        XCTAssertEqual(dropZoneFrame.maxY, 982, accuracy: 0.001)
-        XCTAssertEqual(dropZoneFrame.midX, screenFrame.midX, accuracy: 0.5)
     }
 
     @MainActor
@@ -116,8 +110,7 @@ final class NotchGeometryAndStateTests: XCTestCase {
             (.idle, CGSize(width: 200, height: 32), false),
             (.compactPill, CGSize(width: 340, height: 36), false),
             (.expandedStandard, CGSize(width: 540, height: 240), true),
-            (.expandedDiscord, CGSize(width: 1140, height: 600), true),
-            (.dropZone, CGSize(width: 420, height: 150), false)
+            (.expandedDiscord, CGSize(width: 1140, height: 600), true)
         ]
 
         XCTAssertEqual(NotchState.allCases.count, expectedSizes.count)
@@ -154,34 +147,6 @@ final class NotchGeometryAndStateTests: XCTestCase {
         }
     }
 
-    func testDropTriggerZoneGeometry() {
-        let notchedFrame = NSRect(x: 0, y: 0, width: 1512, height: 982)
-        let notchedMetrics = NotchGeometry.metrics(
-            screenFrame: notchedFrame,
-            safeAreaTop: 37,
-            auxLeftWidth: 650,
-            auxRightWidth: 650
-        )
-        let notchedZone = NotchGeometry.dropTriggerZone(metrics: notchedMetrics)
-        XCTAssertEqual(notchedZone.height, 90, accuracy: 0.001)
-        XCTAssertEqual(notchedZone.width, 372, accuracy: 0.001)
-        XCTAssertEqual(notchedZone.maxY, notchedFrame.maxY, accuracy: 0.001)
-        XCTAssertEqual(notchedZone.midX, notchedFrame.midX, accuracy: 0.5)
-
-        let nonNotchedFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let nonNotchedMetrics = NotchGeometry.metrics(
-            screenFrame: nonNotchedFrame,
-            safeAreaTop: 0,
-            auxLeftWidth: 0,
-            auxRightWidth: 0
-        )
-        let nonNotchedZone = NotchGeometry.dropTriggerZone(metrics: nonNotchedMetrics)
-        XCTAssertEqual(nonNotchedZone.height, 90, accuracy: 0.001)
-        XCTAssertEqual(nonNotchedZone.width, 360, accuracy: 0.001)
-        XCTAssertEqual(nonNotchedZone.maxY, nonNotchedFrame.maxY, accuracy: 0.001)
-        XCTAssertEqual(nonNotchedZone.midX, nonNotchedFrame.midX, accuracy: 0.5)
-    }
-
     // MARK: - AppState State Machine
 
     @MainActor
@@ -191,7 +156,7 @@ final class NotchGeometryAndStateTests: XCTestCase {
         XCTAssertEqual(state.selectedTab, .agents)
         XCTAssertFalse(state.isTextInputActive)
 
-        for tab in [NotchTab.agents, .media, .converter] {
+        for tab in [NotchTab.agents, .media] {
             state.collapse()
             state.selectTab(tab)
             XCTAssertEqual(state.notchState, .idle)
@@ -299,97 +264,11 @@ final class NotchGeometryAndStateTests: XCTestCase {
     }
 
     @MainActor
-    func testAppStateDropZoneAndDroppedFiles() {
-        let state = AppState()
-
-        state.enterDropZone()
-        XCTAssertEqual(state.notchState, .dropZone)
-        state.exitDropZone()
-        XCTAssertEqual(state.notchState, .idle)
-
-        // Preserves expanded state across drop zone
-        state.expand(to: .agents)
-        state.enterDropZone()
-        XCTAssertEqual(state.notchState, .dropZone)
-        state.exitDropZone()
-        XCTAssertEqual(state.notchState, .expandedStandard)
-
-        // Falls back to idle if compact alert was dismissed while in drop zone
-        state.collapse()
-        let alert = CompactAlert(
-            sourceIcon: "sparkles",
-            accentHex: "#D97757",
-            title: "Test",
-            subtitle: "Sub",
-            targetTab: .agents
-        )
-        state.showCompactAlert(alert, autoDismissAfter: nil)
-        XCTAssertEqual(state.notchState, .compactPill)
-        state.enterDropZone()
-        XCTAssertEqual(state.notchState, .dropZone)
-        state.dismissCompactAlert()
-        state.exitDropZone()
-        XCTAssertEqual(state.notchState, .idle)
-
-        // Empty drop array is ignored
-        var receivedURLs: [[URL]] = []
-        state.onDroppedFileURLs = { urls in
-            receivedURLs.append(urls)
-        }
-
-        state.handleDroppedFiles([])
-        XCTAssertTrue(receivedURLs.isEmpty)
-
-        let fileA = URL(fileURLWithPath: "/tmp/sample-a.png")
-        let fileB = URL(fileURLWithPath: "/tmp/sample-b.mov")
-        state.handleDroppedFiles([fileA, fileB])
-        XCTAssertEqual(receivedURLs.count, 1)
-        XCTAssertEqual(receivedURLs.first, [fileA, fileB])
-    }
-
-    @MainActor
-    func testFileDropZoneActivationRejectsStalePasteboardAndInternalDrags() {
-        XCTAssertFalse(
-            NotchWindowController.shouldActivateFileDropZone(
-                startedInsidePanel: false,
-                currentDragChangeCount: 5,
-                baselineDragChangeCount: 5,
-                pasteboardHasFileURLs: true
-            )
-        )
-        XCTAssertFalse(
-            NotchWindowController.shouldActivateFileDropZone(
-                startedInsidePanel: true,
-                currentDragChangeCount: 6,
-                baselineDragChangeCount: 5,
-                pasteboardHasFileURLs: true
-            )
-        )
-        XCTAssertFalse(
-            NotchWindowController.shouldActivateFileDropZone(
-                startedInsidePanel: false,
-                currentDragChangeCount: 6,
-                baselineDragChangeCount: 5,
-                pasteboardHasFileURLs: false
-            )
-        )
-        XCTAssertTrue(
-            NotchWindowController.shouldActivateFileDropZone(
-                startedInsidePanel: false,
-                currentDragChangeCount: 6,
-                baselineDragChangeCount: 5,
-                pasteboardHasFileURLs: true
-            )
-        )
-    }
-
-    @MainActor
     func testHoverAutoExpandOnlyTriggersInIdleState() {
         XCTAssertTrue(NotchWindowController.shouldAutoExpandOnHover(for: .idle))
         XCTAssertFalse(NotchWindowController.shouldAutoExpandOnHover(for: .compactPill))
         XCTAssertFalse(NotchWindowController.shouldAutoExpandOnHover(for: .expandedStandard))
         XCTAssertFalse(NotchWindowController.shouldAutoExpandOnHover(for: .expandedDiscord))
-        XCTAssertFalse(NotchWindowController.shouldAutoExpandOnHover(for: .dropZone))
     }
 
     @MainActor
@@ -593,7 +472,7 @@ final class NotchGeometryAndStateTests: XCTestCase {
 
     @MainActor
     func testShouldShowMediaThumbnailOverMascot() {
-        typealias Container = NotchContainerView<EmptyView, EmptyView, EmptyView, EmptyView>
+        typealias Container = NotchContainerView<EmptyView, EmptyView, EmptyView>
 
         XCTAssertTrue(
             Container.shouldShowMediaThumbnailOverMascot(
@@ -642,7 +521,7 @@ final class NotchGeometryAndStateTests: XCTestCase {
                 isScreenAsleep: false
             )
         )
-        for state in [NotchState.idle, .compactPill, .expandedDiscord, .dropZone] {
+        for state in [NotchState.idle, .compactPill, .expandedDiscord] {
             XCTAssertFalse(
                 MediaControllerView.isExpandedMediaMascotActive(
                     notchState: state,
@@ -652,7 +531,7 @@ final class NotchGeometryAndStateTests: XCTestCase {
                 )
             )
         }
-        for tab in [NotchTab.agents, .discord, .converter] {
+        for tab in [NotchTab.agents, .discord] {
             XCTAssertFalse(
                 MediaControllerView.isExpandedMediaMascotActive(
                     notchState: .expandedStandard,
@@ -690,7 +569,7 @@ final class NotchGeometryAndStateTests: XCTestCase {
             panelScreenFrame: frame,
             isEmptyState: false
         )
-        XCTAssertEqual(playerAnchor, CGPoint(x: 883, y: 748))
+        XCTAssertEqual(playerAnchor, CGPoint(x: 880, y: 740))
         let emptyAnchor = MediaControllerView.mascotAnchorPoint(
             panelScreenFrame: frame,
             isEmptyState: true
@@ -703,6 +582,15 @@ final class NotchGeometryAndStateTests: XCTestCase {
         XCTAssertEqual(logoBounds.midX, 0, accuracy: 0.01)
         XCTAssertLessThanOrEqual(logoBounds.width, 66.01)
         XCTAssertLessThanOrEqual(logoBounds.height, 28.01)
+
+        let mediaCanvas = CGSize(width: 84, height: 64)
+        let mediaBody = NotchMascotEngine.bodySize(for: mediaCanvas)
+        let topHeadroom = (mediaCanvas.height - mediaBody.height) * 0.5
+        let requiredTopClearance = 0.22 * mediaBody.height + (mediaBody.width * 0.5) * sin(0.12) + 2.5
+        XCTAssertGreaterThan(topHeadroom, requiredTopClearance)
+        let sideMargin = (mediaCanvas.width - mediaBody.width) * 0.5
+        let requiredSideMargin = 0.09 * mediaBody.height + 0.08 * mediaBody.width
+        XCTAssertGreaterThan(sideMargin, requiredSideMargin)
 
         let engine = NotchMascotEngine()
         engine.setMood(.dancing, accentHex: "#FA233B")
