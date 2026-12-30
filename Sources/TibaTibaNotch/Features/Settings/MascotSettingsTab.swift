@@ -12,7 +12,6 @@ struct MascotSettingsTab: View {
     @State private var winkPulse: Int = 0
     @State private var dizzyPulse: Int = 0
     @State private var interactionGlowHex: String? = nil
-    @State private var interactionLabel: String? = nil
     @State private var linkEyes: Bool = true
     @State private var hoveredPreset: MascotColorPreset? = nil
 
@@ -50,13 +49,12 @@ struct MascotSettingsTab: View {
 
                 HStack(alignment: .top, spacing: 20) {
                     VStack(alignment: .leading, spacing: 16) {
-                        SettingsDetailHeader(tab: .mascot)
                         livePreviewCard(stageHeight: 184, compactControls: true)
                         visibilityCard
                         Spacer(minLength: 0)
                     }
                     .frame(width: leftWidth)
-                    .padding(.top, 24)
+                    .padding(.top, 12)
                     .padding(.bottom, 24)
 
                     ScrollView {
@@ -66,7 +64,7 @@ struct MascotSettingsTab: View {
                             faceAndExpressionCard
                             effectsAndAccentsCard
                         }
-                        .padding(.top, 24)
+                        .padding(.top, 12)
                         .padding(.bottom, 28)
                         .padding(.trailing, 2)
                     }
@@ -78,11 +76,10 @@ struct MascotSettingsTab: View {
             } else {
                 VStack(spacing: 0) {
                     VStack(alignment: .leading, spacing: 12) {
-                        SettingsDetailHeader(tab: .mascot)
                         livePreviewCard(stageHeight: 126, compactControls: false)
                     }
                     .padding(.horizontal, 24)
-                    .padding(.top, 20)
+                    .padding(.top, 10)
                     .padding(.bottom, 14)
 
                     SettingsCardDivider()
@@ -127,16 +124,6 @@ struct MascotSettingsTab: View {
                     )
 
                 VStack {
-                    HStack {
-                        statePill(appearance: appearance)
-                        Spacer()
-                        realScaleNotchBadge(
-                            appearance: appearance,
-                            mood: activeMood,
-                            mediaHex: previewMediaHex
-                        )
-                    }
-                    .padding(10)
                     Spacer()
                     Text("Click mascot to wink · Click 3× for dizzy")
                         .font(.system(size: 10.5, weight: .medium))
@@ -165,15 +152,6 @@ struct MascotSettingsTab: View {
                         onInteractionGlowHexChanged: { hex in
                             Task { @MainActor in
                                 interactionGlowHex = hex
-                                if let hex = hex {
-                                    let normalized = MascotAppearance.normalizedHex(hex, fallback: "")
-                                    let dizzyNorm = MascotAppearance.normalizedHex(appearance.dizzyAccentHex, fallback: "")
-                                    interactionLabel = (normalized == dizzyNorm && normalized != MascotAppearance.normalizedHex(appearance.sparkHex, fallback: ""))
-                                        ? "Dizzy"
-                                        : (interactionLabel == "Dizzy" ? "Dizzy" : "Winking")
-                                } else {
-                                    interactionLabel = nil
-                                }
                             }
                         }
                     )
@@ -301,7 +279,6 @@ struct MascotSettingsTab: View {
     private func testWinkButton(appearance: MascotAppearance, expand: Bool) -> some View {
         let accent = accessibleBadgeColor(fromHex: appearance.sparkHex)
         return Button {
-            interactionLabel = "Winking"
             winkPulse &+= 1
         } label: {
             HStack(spacing: 4) {
@@ -330,7 +307,6 @@ struct MascotSettingsTab: View {
     private func testDizzyButton(appearance: MascotAppearance, expand: Bool) -> some View {
         let accent = accessibleBadgeColor(fromHex: appearance.dizzyAccentHex)
         return Button {
-            interactionLabel = "Dizzy"
             dizzyPulse &+= 1
         } label: {
             HStack(spacing: 4) {
@@ -354,82 +330,6 @@ struct MascotSettingsTab: View {
         }
         .buttonStyle(.plain)
         .pointingHandCursor(true)
-    }
-
-    private func statePill(appearance: MascotAppearance) -> some View {
-        let label: String
-        let dotColor: Color
-        if let activeInteraction = interactionLabel, interactionGlowHex != nil {
-            label = activeInteraction
-            dotColor = Color(hex: interactionGlowHex ?? appearance.sparkHex)
-        } else {
-            switch previewMode {
-            case .idle:
-                label = "Idle"
-                dotColor = accessibleBadgeColor(fromHex: appearance.leftEyeHex)
-            case .dancing:
-                label = "Dancing"
-                let dancing = NotchMascotEngine.resolveDancingColors(
-                    appearance: appearance,
-                    mediaAccentHex: previewMediaSource.accentHex
-                )
-                dotColor = Color(hex: dancing.glowHex)
-            case .pending:
-                label = "Pending"
-                dotColor = accessibleBadgeColor(fromHex: appearance.pendingBadgeHex)
-            }
-        }
-
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.86))
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(
-            Capsule()
-                .fill(Color.white.opacity(0.08))
-        )
-        .overlay(
-            Capsule()
-                .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
-        )
-    }
-
-    private func realScaleNotchBadge(
-        appearance: MascotAppearance,
-        mood: NotchMascotMood,
-        mediaHex: String?
-    ) -> some View {
-        HStack(spacing: 6) {
-            Text("1× Notch")
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(Color.white.opacity(0.45))
-
-            NotchMascotView(
-                mood: mood,
-                mediaAccentHex: mediaHex,
-                appearance: appearance,
-                isActive: true,
-                canvasSize: 22,
-                canvasWidth: 38,
-                targetFPS: NotchMascotClock.idleFPS
-            )
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                Capsule()
-                    .fill(Color.black)
-                    .overlay(
-                        Capsule()
-                            .stroke(Color.white.opacity(0.14), lineWidth: 0.75)
-                    )
-            )
-        }
     }
 
     private func resolvedPreviewGlow(appearance: MascotAppearance) -> (color: Color, opacity: Double) {

@@ -32,25 +32,6 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    public var subtitle: String {
-        switch self {
-        case .general:
-            return "Display, hover timing, shortcuts, and notch mascot."
-        case .mascot:
-            return "Customize mascot colors, presets, and live expressions."
-        case .agents:
-            return "Local hook server, one-click hook setup, and active coding agents."
-        case .media:
-            return "Playback source priority and YouTube Music browser bridge."
-        case .discord:
-            return "Embedded OLED Discord Web client and optional Desktop voice RPC."
-        case .converter:
-            return "Default output folder, quality preset, and local CLI tools."
-        case .about:
-            return "Version, system architecture, and software updates."
-        }
-    }
-
     public var iconName: String {
         switch self {
         case .general:
@@ -148,10 +129,14 @@ public struct SettingsRootView: View {
             Rectangle()
                 .fill(SettingsPalette.divider)
                 .frame(width: 1)
+                .ignoresSafeArea(.all, edges: .top)
             detailPane
         }
         .frame(minWidth: 700, minHeight: 500)
-        .background(SettingsPalette.canvas)
+        .background(
+            SettingsPalette.canvas
+                .ignoresSafeArea(.all, edges: .top)
+        )
     }
 
     // MARK: - Sidebar
@@ -161,18 +146,20 @@ public struct SettingsRootView: View {
             HStack(spacing: 10) {
                 TibaNotchLogoEmblem(size: 32)
 
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text("Tiba Tiba Notch")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
                         .lineLimit(1)
-                    Text("Command Hub")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(Color.white.opacity(0.55))
+
+                    Text("v\(updateChecker.currentVersion) · Build \(updateChecker.buildNumber)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.48))
+                        .lineLimit(1)
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 36)
+            .padding(.top, 10)
             .padding(.bottom, 10)
 
             SettingsCardDivider()
@@ -186,20 +173,13 @@ public struct SettingsRootView: View {
             }
 
             Spacer(minLength: 12)
-
-            SettingsCardDivider()
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
-
-            Text("v\(updateChecker.currentVersion) · Build \(updateChecker.buildNumber)")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundColor(Color.white.opacity(0.42))
-                .padding(.horizontal, 14)
-                .padding(.bottom, 14)
         }
         .frame(width: 210)
         .frame(maxHeight: .infinity)
-        .background(SettingsSidebarMaterial())
+        .background(
+            SettingsSidebarMaterial()
+                .ignoresSafeArea(.all, edges: .top)
+        )
     }
 
     private func sidebarButton(for tab: SettingsTab) -> some View {
@@ -285,20 +265,16 @@ public struct SettingsRootView: View {
         if navigation.selectedTab == .mascot {
             MascotSettingsTab(settingsStore: settingsStore)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(SettingsPalette.canvas)
+                .background(
+                    SettingsPalette.canvas
+                        .ignoresSafeArea(.all, edges: .top)
+                )
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    SettingsDetailHeader(tab: navigation.selectedTab)
-
                     switch navigation.selectedTab {
                     case .general:
-                        GeneralSettingsTab(
-                            settingsStore: settingsStore,
-                            onOpenMascotCustomization: {
-                                navigation.selectedTab = .mascot
-                            }
-                        )
+                        GeneralSettingsTab(settingsStore: settingsStore)
                     case .mascot:
                         EmptyView()
                     case .agents:
@@ -332,53 +308,16 @@ public struct SettingsRootView: View {
                 }
                 .frame(maxWidth: 660, alignment: .leading)
                 .padding(.horizontal, 28)
-                .padding(.top, 28)
+                .padding(.top, 12)
                 .padding(.bottom, 28)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(SettingsPalette.canvas)
+            .background(
+                SettingsPalette.canvas
+                    .ignoresSafeArea(.all, edges: .top)
+            )
         }
-    }
-}
-
-struct SettingsDetailHeader: View {
-    let tab: SettingsTab
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(tab.accentColor.opacity(0.16))
-                    .frame(width: 32, height: 32)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(tab.accentColor.opacity(0.30), lineWidth: 0.75)
-                    )
-
-                if tab == .discord {
-                    DiscordLogoIcon(size: 16)
-                        .foregroundColor(tab.accentColor)
-                } else {
-                    Image(systemName: tab.iconName)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(tab.accentColor)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(tab.title)
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(.white)
-
-                Text(tab.subtitle)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundColor(Color.white.opacity(0.56))
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.bottom, 2)
     }
 }
 
