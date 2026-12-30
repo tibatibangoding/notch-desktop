@@ -1,5 +1,7 @@
+import AppKit
 import Carbon.HIToolbox
 import Foundation
+import SwiftUI
 import XCTest
 @testable import TibaTibaNotch
 
@@ -41,6 +43,20 @@ final class SettingsStoreTests: XCTestCase {
             keyCode: 46,
             modifiers: UInt32(cmdKey | shiftKey),
             displayString: "⌘⇧M"
+        )
+        store.settings.mascotAppearance = MascotAppearance(
+            bodyTopHex: "#191B2E",
+            bodyBottomHex: "#0B0C16",
+            rimHex: "#00E5FF",
+            glowHex: "#00E5FF",
+            leftEyeHex: "#00E5FF",
+            rightEyeHex: "#FF2E93",
+            winkEyeHex: "#FFF176",
+            mouthHex: "#E2F1FF",
+            sparkHex: "#FFEA00",
+            dizzyAccentHex: "#FF2E93",
+            pendingBadgeHex: "#00E5FF",
+            useMediaAccentWhenPlaying: false
         )
 
         // Agents
@@ -90,6 +106,7 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.settings.hoverDelayMs, expected.hoverDelayMs)
         XCTAssertEqual(reloaded.settings.fullscreenBehavior, expected.fullscreenBehavior)
         XCTAssertEqual(reloaded.settings.globalHotkey, expected.globalHotkey)
+        XCTAssertEqual(reloaded.settings.mascotAppearance, expected.mascotAppearance)
 
         // Agents
         XCTAssertEqual(reloaded.settings.hookServerPort, expected.hookServerPort)
@@ -144,6 +161,7 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(decoded.discordAccessToken, "")
         XCTAssertEqual(decoded.discordRefreshToken, "")
         XCTAssertTrue(decoded.showIdleMascot)
+        XCTAssertEqual(decoded.mascotAppearance, MascotAppearance.default)
     }
 
     func testShowIdleMascotDefaultPersistenceAndLegacyDecode() async throws {
@@ -166,6 +184,7 @@ final class SettingsStoreTests: XCTestCase {
         let legacyJSON = #"{"hoverDelayMs": 200}"#
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
         XCTAssertTrue(decoded.showIdleMascot)
+        XCTAssertEqual(decoded.mascotAppearance, MascotAppearance.default)
     }
 
     func testResetToDefaultsAndIsAgentEnabled() async throws {
@@ -314,5 +333,99 @@ final class SettingsStoreTests: XCTestCase {
 
         let reloaded = SettingsStore(userDefaults: recording, debounceInterval: 0)
         XCTAssertEqual(reloaded.settings.hoverDelayMs, 360)
+    }
+
+    func testAgentKindOfficialLogoAssetsExist() {
+        let assetNames = AgentKind.allCases.map(\.assetIconName)
+        XCTAssertEqual(Set(assetNames).count, AgentKind.allCases.count, "Each agent must have a unique logo asset name")
+
+        for agent in AgentKind.allCases {
+            XCTAssertFalse(agent.assetIconName.isEmpty)
+            XCTAssertNotNil(
+                NSImage(named: agent.assetIconName),
+                "Missing official SVG asset '\(agent.assetIconName)' for agent \(agent.rawValue)"
+            )
+        }
+    }
+
+    func testMascotAppearancePresetsHexNormalizationAndColorRoundTrip() {
+        XCTAssertEqual(MascotAppearance.normalizedHex("#a1b2c3", fallback: "#000000"), "#A1B2C3")
+        XCTAssertEqual(MascotAppearance.normalizedHex("a1b2c3", fallback: "#000000"), "#A1B2C3")
+        XCTAssertEqual(MascotAppearance.normalizedHex("#0af", fallback: "#000000"), "#00AAFF")
+        XCTAssertEqual(MascotAppearance.normalizedHex("invalid", fallback: "#123456"), "#123456")
+        XCTAssertEqual(MascotAppearance.normalizedHex("#12345", fallback: "#123456"), "#123456")
+
+        XCTAssertTrue(MascotAppearance.isValidHex("#0af"))
+        XCTAssertTrue(MascotAppearance.isValidHex("0A84FF"))
+        XCTAssertFalse(MascotAppearance.isValidHex("GGGGGG"))
+
+        XCTAssertEqual(Color(hex: "#0A84FF").toHexString(), "#0A84FF")
+        XCTAssertEqual(Color(hex: "#FFB81C").toHexString(), "#FFB81C")
+
+        XCTAssertEqual(MascotColorPreset.allCases.count, 10)
+        XCTAssertEqual(MascotColorPreset.tibaClassic.appearance, .default)
+        XCTAssertEqual(MascotColorPreset.matching(.default), .tibaClassic)
+        XCTAssertNotEqual(
+            MascotColorPreset.cyberNeon.appearance.leftEyeHex,
+            MascotColorPreset.cyberNeon.appearance.rightEyeHex
+        )
+
+        var custom = MascotAppearance.default
+        custom.useMediaAccentWhenPlaying = false
+        let applied = custom.applyingColors(from: MascotColorPreset.sakuraNight.appearance)
+        XCTAssertFalse(applied.useMediaAccentWhenPlaying)
+        XCTAssertTrue(applied.matchesColors(of: MascotColorPreset.sakuraNight.appearance))
+        XCTAssertEqual(MascotColorPreset.matching(applied), .sakuraNight)
+
+        let randomized = MascotAppearance.randomized(preservingMediaSync: false)
+        XCTAssertFalse(randomized.useMediaAccentWhenPlaying)
+        for hex in [
+            randomized.bodyTopHex,
+            randomized.bodyBottomHex,
+            randomized.rimHex,
+            randomized.glowHex,
+            randomized.leftEyeHex,
+            randomized.rightEyeHex,
+            randomized.winkEyeHex,
+            randomized.mouthHex,
+            randomized.sparkHex,
+            randomized.dizzyAccentHex,
+            randomized.pendingBadgeHex
+        ] {
+            XCTAssertEqual(hex.count, 7, "Expected #RRGGBB format, got \(hex)")
+            XCTAssertTrue(hex.hasPrefix("#"))
+            XCTAssertTrue(MascotAppearance.isValidHex(hex))
+        }
+    }
+
+    func testAppBundleIncludesCompiledAppIcon() throws {
+        XCTAssertEqual(
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String,
+            "Tiba Tiba Notch"
+        )
+        XCTAssertEqual(
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+            "Tiba Tiba Notch"
+        )
+        XCTAssertEqual(
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleExecutable") as? String,
+            "Tiba Tiba Notch"
+        )
+        XCTAssertEqual(
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleIdentifier") as? String,
+            "com.tibatibangoding.tibatibanotch"
+        )
+        XCTAssertEqual(
+            Bundle.main.bundleURL.lastPathComponent,
+            "Tiba Tiba Notch.app"
+        )
+        XCTAssertEqual(
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+            "AppIcon"
+        )
+        let icnsURL = try XCTUnwrap(Bundle.main.url(forResource: "AppIcon", withExtension: "icns"))
+        let iconImage = try XCTUnwrap(NSImage(contentsOf: icnsURL))
+        XCTAssertGreaterThan(iconImage.size.width, 0)
+        XCTAssertGreaterThan(iconImage.size.height, 0)
     }
 }

@@ -25,13 +25,13 @@ final class NotchGeometryAndStateTests: XCTestCase {
         XCTAssertEqual(metrics.notchHeight, 37, accuracy: 0.001)
 
         let idleFrame = NotchGeometry.panelFrame(for: .idle, metrics: metrics, hasIdleActivity: false)
-        XCTAssertEqual(idleFrame.width, 276, accuracy: 0.001)
+        XCTAssertEqual(idleFrame.width, 320, accuracy: 0.001)
         XCTAssertEqual(idleFrame.height, 37, accuracy: 0.001)
         XCTAssertEqual(idleFrame.maxY, 982, accuracy: 0.001)
         XCTAssertEqual(idleFrame.midX, screenFrame.midX, accuracy: 0.5)
 
         let idleActiveFrame = NotchGeometry.panelFrame(for: .idle, metrics: metrics, hasIdleActivity: true)
-        XCTAssertEqual(idleActiveFrame.width, 308, accuracy: 0.001)
+        XCTAssertEqual(idleActiveFrame.width, 328, accuracy: 0.001)
         XCTAssertEqual(idleActiveFrame.height, 37, accuracy: 0.001)
         XCTAssertEqual(idleActiveFrame.maxY, 982, accuracy: 0.001)
         XCTAssertEqual(idleActiveFrame.midX, screenFrame.midX, accuracy: 0.5)
@@ -623,5 +623,287 @@ final class NotchGeometryAndStateTests: XCTestCase {
                 hasPhysicalNotch: false
             )
         )
+    }
+
+    @MainActor
+    func testExpandedMediaMascotHelpers() {
+        XCTAssertEqual(NotchMascotClock.expandedFPS, 60, accuracy: 0.0001)
+        XCTAssertEqual(NotchMascotClock.interval(forFPS: 60), 0.015, accuracy: 0.0001)
+        XCTAssertEqual(NotchMascotClock.interval(forFPS: 30), 0.03, accuracy: 0.0001)
+
+        XCTAssertEqual(MediaControllerView.mascotMood(isPlaying: true), .dancing)
+        XCTAssertEqual(MediaControllerView.mascotMood(isPlaying: false), .calm)
+
+        XCTAssertTrue(
+            MediaControllerView.isExpandedMediaMascotActive(
+                notchState: .expandedStandard,
+                selectedTab: .media,
+                isPanelVisible: true,
+                isScreenAsleep: false
+            )
+        )
+        for state in [NotchState.idle, .compactPill, .expandedDiscord, .dropZone] {
+            XCTAssertFalse(
+                MediaControllerView.isExpandedMediaMascotActive(
+                    notchState: state,
+                    selectedTab: .media,
+                    isPanelVisible: true,
+                    isScreenAsleep: false
+                )
+            )
+        }
+        for tab in [NotchTab.agents, .discord, .converter] {
+            XCTAssertFalse(
+                MediaControllerView.isExpandedMediaMascotActive(
+                    notchState: .expandedStandard,
+                    selectedTab: tab,
+                    isPanelVisible: true,
+                    isScreenAsleep: false
+                )
+            )
+        }
+        XCTAssertFalse(
+            MediaControllerView.isExpandedMediaMascotActive(
+                notchState: .expandedStandard,
+                selectedTab: .media,
+                isPanelVisible: false,
+                isScreenAsleep: false
+            )
+        )
+        XCTAssertFalse(
+            MediaControllerView.isExpandedMediaMascotActive(
+                notchState: .expandedStandard,
+                selectedTab: .media,
+                isPanelVisible: true,
+                isScreenAsleep: true
+            )
+        )
+
+        XCTAssertNil(
+            MediaControllerView.mascotAnchorPoint(
+                panelScreenFrame: .zero,
+                isEmptyState: false
+            )
+        )
+        let frame = NSRect(x: 400, y: 700, width: 540, height: 240)
+        let playerAnchor = MediaControllerView.mascotAnchorPoint(
+            panelScreenFrame: frame,
+            isEmptyState: false
+        )
+        XCTAssertEqual(playerAnchor, CGPoint(x: 883, y: 748))
+        let emptyAnchor = MediaControllerView.mascotAnchorPoint(
+            panelScreenFrame: frame,
+            isEmptyState: true
+        )
+        XCTAssertEqual(emptyAnchor, CGPoint(x: 670, y: 835))
+
+        let logoPath = NotchMascotEngine.wingedNotchPath(width: 66, height: 28)
+        let logoBounds = logoPath.boundingRect
+        XCTAssertFalse(logoPath.isEmpty)
+        XCTAssertEqual(logoBounds.midX, 0, accuracy: 0.01)
+        XCTAssertLessThanOrEqual(logoBounds.width, 66.01)
+        XCTAssertLessThanOrEqual(logoBounds.height, 28.01)
+
+        let engine = NotchMascotEngine()
+        engine.setMood(.dancing, accentHex: "#FA233B")
+        let baseDate = Date(timeIntervalSinceReferenceDate: 1_000)
+        for frameIndex in 0..<60 {
+            let date = baseDate.addingTimeInterval(Double(frameIndex) / NotchMascotClock.expandedFPS)
+            engine.advance(
+                to: date,
+                anchorScreenPoint: playerAnchor,
+                mouseLocation: CGPoint(x: 700, y: 500),
+                fps: NotchMascotClock.expandedFPS
+            )
+        }
+        XCTAssertTrue(engine.yaw.isFinite)
+        XCTAssertTrue(engine.pitch.isFinite)
+        XCTAssertTrue(engine.sx.isFinite && engine.sx > 0)
+        XCTAssertTrue(engine.sy.isFinite && engine.sy > 0)
+        XCTAssertTrue(engine.oy.isFinite)
+        XCTAssertTrue(engine.open.isFinite && engine.open > 0 && engine.open <= 1)
+        XCTAssertTrue(engine.dancingLevel.isFinite && engine.dancingLevel > 0.9)
+    }
+
+    @MainActor
+    func testNotchMascotImmediateDanceAndSlapDizzyLifecycle() {
+        // Calm idle mascot never blinks or winks automatically.
+        let idleEngine = NotchMascotEngine()
+        idleEngine.syncMood(.calm)
+        var idleNow = 50.0
+        while idleNow < 55.0 {
+            idleNow += 1.0 / 60.0
+            idleEngine.update(dt: 1.0 / 60.0, now: idleNow)
+            XCTAssertFalse(idleEngine.isWinking)
+            XCTAssertEqual(idleEngine.open, 1.0, accuracy: 0.0001)
+        }
+
+        let engine = NotchMascotEngine()
+        var glowEvents: [String?] = []
+        engine.onInteractionGlowHexChanged = { hex in
+            glowEvents.append(hex)
+        }
+
+        // First sync while playing starts dancing immediately (no fade-in delay).
+        engine.syncMood(.dancing, accentHex: "#FA233B")
+        XCTAssertEqual(engine.mood, .dancing)
+        XCTAssertEqual(engine.dancingLevel, 1.0, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(engine.blush, 0.5)
+
+        // Clicks 1 and 2 enter winking state with orange-gold spark glow.
+        engine.slap(at: 100.0)
+        XCTAssertTrue(engine.isWinking)
+        XCTAssertFalse(engine.isDizzy)
+        XCTAssertEqual(glowEvents.last ?? nil, "#FFB81C")
+
+        engine.slap(at: 100.3)
+        XCTAssertTrue(engine.isWinking)
+        XCTAssertFalse(engine.isDizzy)
+
+        // Click 3 within 1.7s triggers dizzy state with pink glow and 3D roll.
+        engine.slap(at: 100.6)
+        XCTAssertTrue(engine.isDizzy)
+        XCTAssertFalse(engine.isWinking)
+        XCTAssertEqual(glowEvents.last ?? nil, "#F472B6")
+
+        // Mid-dizzy roll spins eyes cleanly with finite projections.
+        var now = 100.6
+        while now < 101.25 {
+            now += 1.0 / 60.0
+            engine.update(dt: 1.0 / 60.0, now: now)
+        }
+        XCTAssertTrue(engine.isDizzy)
+        XCTAssertGreaterThan(engine.roll, 0)
+        let rolledEyes = NotchMascotEngine.projectEyes(
+            radius: 14,
+            yaw: engine.yaw,
+            pitch: engine.pitch,
+            roll: engine.roll
+        )
+        XCTAssertEqual(rolledEyes.count, 2)
+        for eye in rolledEyes {
+            XCTAssertTrue(eye.x.isFinite && eye.y.isFinite)
+            XCTAssertTrue(eye.scaleX.isFinite && eye.scaleY.isFinite)
+        }
+
+        // Advance past dizzy recovery (100.6 + 3.3 = 103.9s).
+        while now < 103.95 {
+            now += 1.0 / 60.0
+            engine.update(dt: 1.0 / 60.0, now: now)
+        }
+        XCTAssertFalse(engine.isDizzy)
+        XCTAssertEqual(engine.roll, 0, accuracy: 0.0001)
+        XCTAssertNil(glowEvents.last!)
+
+        // Resumes dancing smoothly after recovery.
+        while now < 104.25 {
+            now += 1.0 / 60.0
+            engine.update(dt: 1.0 / 60.0, now: now)
+        }
+        XCTAssertGreaterThan(engine.dancingLevel, 0.9)
+
+        // Slow clicks (> 1.7s apart) stay winking and never trigger dizzy.
+        let slowEngine = NotchMascotEngine()
+        slowEngine.slap(at: 200.0)
+        slowEngine.slap(at: 202.0)
+        slowEngine.slap(at: 204.0)
+        XCTAssertFalse(slowEngine.isDizzy)
+        XCTAssertTrue(slowEngine.isWinking)
+    }
+
+    @MainActor
+    func testNotchMascotCustomAppearanceGlowAndTriggers() {
+        XCTAssertEqual(AppState().mascotAppearance, .default)
+
+        let engine = NotchMascotEngine()
+        var glowEvents: [String?] = []
+        engine.onInteractionGlowHexChanged = { hex in
+            glowEvents.append(hex)
+        }
+
+        let cyber = MascotColorPreset.cyberNeon.appearance
+        engine.setAppearance(cyber)
+        XCTAssertEqual(engine.appearance, cyber)
+
+        engine.triggerWink(at: 100.0)
+        XCTAssertTrue(engine.isWinking)
+        XCTAssertFalse(engine.isDizzy)
+        XCTAssertEqual(glowEvents.last ?? nil, cyber.sparkHex)
+
+        engine.triggerDizzy(at: 101.0)
+        XCTAssertTrue(engine.isDizzy)
+        XCTAssertFalse(engine.isWinking)
+        XCTAssertEqual(glowEvents.last ?? nil, cyber.dizzyAccentHex)
+
+        engine.update(dt: 1.0 / 60.0, now: 101.1)
+        XCTAssertGreaterThan(engine.roll, 0)
+    }
+
+    @MainActor
+    func testNotchMascotDancingColorsContrastAndNoHarshRed() {
+        let black = NotchMascotRGB(r: 0, g: 0, b: 0)
+
+        // Apple Music & YouTube Music reds must remap cleanly away from harsh red.
+        for redHex in ["#FA233B", "#FF0000"] {
+            let refined = NotchMascotEngine.refinedDancingMediaAccent(from: redHex)
+            XCTAssertNotNil(refined)
+            if let refined = refined {
+                let (h, _, _) = NotchMascotEngine.rgbToHSB(refined)
+                XCTAssertFalse(
+                    NotchMascotEngine.isHarshRedHue(h),
+                    "Expected \(redHex) to remap away from harsh red hue, got h=\(h)"
+                )
+            }
+        }
+
+        // Light body (Arctic Frost) stays unstained while dancing and keeps crisp eye contrast.
+        let frostDancing = NotchMascotEngine.resolveDancingColors(
+            appearance: MascotColorPreset.arcticFrost.appearance,
+            mediaAccentHex: "#FA233B"
+        )
+        XCTAssertEqual(frostDancing.bodyTintStrength, 0, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(
+            NotchMascotEngine.contrastRatio(frostDancing.leftEye, frostDancing.effectiveBody),
+            4.5
+        )
+
+        var testAppearances = MascotColorPreset.allCases.map(\.appearance)
+        testAppearances.append(contentsOf: [
+            MascotAppearance(bodyTopHex: "#FFFFFF", bodyBottomHex: "#FFFFFF", rimHex: "#FFFFFF", glowHex: "#FFFFFF", leftEyeHex: "#FFFFFF", rightEyeHex: "#FFFFFF", mouthHex: "#FFFFFF"),
+            MascotAppearance(bodyTopHex: "#000000", bodyBottomHex: "#000000", rimHex: "#000000", glowHex: "#000000", leftEyeHex: "#000000", rightEyeHex: "#000000", mouthHex: "#000000"),
+            MascotAppearance(bodyTopHex: "#FF0000", bodyBottomHex: "#CC0000", rimHex: "#FF0000", glowHex: "#FF0000", leftEyeHex: "#FF0000", rightEyeHex: "#FF0000", mouthHex: "#FF0000"),
+            MascotAppearance(bodyTopHex: "#00FF66", bodyBottomHex: "#00CC55", rimHex: "#00FF66", glowHex: "#00FF66", leftEyeHex: "#00FF66", rightEyeHex: "#00FF66", mouthHex: "#00FF66"),
+            MascotAppearance(bodyTopHex: "#FFEE00", bodyBottomHex: "#FFD500", rimHex: "#FFEE00", glowHex: "#FFEE00", leftEyeHex: "#FFEE00", rightEyeHex: "#FFEE00", mouthHex: "#FFEE00")
+        ])
+
+        let mediaHexOptions: [String?] = [nil, "#FA233B", "#1DB954", "#FF0000"]
+        for baseAppearance in testAppearances {
+            for syncMedia in [true, false] {
+                var appearance = baseAppearance
+                appearance.useMediaAccentWhenPlaying = syncMedia
+                for mediaHex in mediaHexOptions {
+                    let colors = NotchMascotEngine.resolveDancingColors(
+                        appearance: appearance,
+                        mediaAccentHex: mediaHex
+                    )
+                    XCTAssertGreaterThanOrEqual(
+                        NotchMascotEngine.contrastRatio(colors.leftEye, colors.effectiveBody),
+                        4.45
+                    )
+                    XCTAssertGreaterThanOrEqual(
+                        NotchMascotEngine.contrastRatio(colors.rightEye, colors.effectiveBody),
+                        4.45
+                    )
+                    XCTAssertGreaterThanOrEqual(
+                        NotchMascotEngine.contrastRatio(colors.mouth, colors.effectiveBody),
+                        4.45
+                    )
+                    XCTAssertGreaterThanOrEqual(
+                        NotchMascotEngine.contrastRatio(colors.rimBottom, black),
+                        4.45
+                    )
+                }
+            }
+        }
     }
 }
