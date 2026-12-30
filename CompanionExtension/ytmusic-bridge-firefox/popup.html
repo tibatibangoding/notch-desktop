@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tiba Tiba Notch — YouTube Music Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script src="popup.js" defer></script>
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <img
+            class="brand-icon"
+            src="icons/icon-48.png"
+            width="24"
+            height="24"
+            alt="Tiba Tiba Notch"
+          />
+          <div class="brand-copy">
+            <h1 class="brand-title">Tiba Tiba Notch</h1>
+            <p class="brand-subtitle">YouTube Music Bridge</p>
+          </div>
+        </div>
+        <span id="status-badge" class="badge badge-offline" role="status" aria-live="polite">
+          <span class="badge-dot" aria-hidden="true"></span>
+          <span id="status-text">Checking</span>
+        </span>
+      </header>
+
+      <section class="card" aria-labelledby="now-playing-heading">
+        <div class="card-header">
+          <h2 id="now-playing-heading" class="card-title">Now Playing</h2>
+          <span id="playback-pill" class="playback-pill" hidden>Paused</span>
+        </div>
+
+        <div id="track-info" class="track-info" hidden>
+          <p id="track-title" class="track-title"></p>
+          <p id="track-artist" class="track-artist"></p>
+        </div>
+
+        <div id="track-empty" class="track-empty">
+          <p class="empty-copy">No active YouTube Music tab detected yet.</p>
+          <button id="open-ytm-btn" type="button" class="btn btn-secondary btn-compact">
+            Open music.youtube.com
+          </button>
+        </div>
+      </section>
+
+      <details id="advanced-panel" class="card advanced-card">
+        <summary class="advanced-summary">
+          <span class="advanced-title">Advanced</span>
+          <span class="advanced-meta">
+            <span id="endpoint-summary" class="endpoint-summary">127.0.0.1:7842</span>
+            <span class="chevron" aria-hidden="true"></span>
+          </span>
+        </summary>
+
+        <div class="advanced-body">
+          <p class="helper-copy">
+            Only needed if you changed the port or Bearer token in Tiba Tiba Notch → Settings → AI Agents.
+          </p>
+
+          <form id="config-form" class="form" novalidate>
+            <div class="field">
+              <label for="port-input" class="field-label">Local Port</label>
+              <input
+                id="port-input"
+                name="port"
+                type="number"
+                inputmode="numeric"
+                min="1"
+                max="65535"
+                step="1"
+                value="7842"
+                class="input input-mono"
+                autocomplete="off"
+                required
+              />
+            </div>
+
+            <div class="field">
+              <label for="token-input" class="field-label">Bearer Token <span class="label-hint">(optional)</span></label>
+              <div class="token-group">
+                <input
+                  id="token-input"
+                  name="token"
+                  type="password"
+                  class="input input-mono token-input"
+                  placeholder="Leave blank unless set in app"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button
+                  id="toggle-token-btn"
+                  type="button"
+                  class="btn-inline"
+                  aria-pressed="false"
+                  aria-controls="token-input"
+                >
+                  Show
+                </button>
+              </div>
+            </div>
+
+            <div class="actions">
+              <button id="save-btn" type="submit" class="btn btn-primary">
+                Save &amp; Test
+              </button>
+              <button id="reset-btn" type="button" class="btn btn-secondary">
+                Reset
+              </button>
+            </div>
+
+            <p id="feedback-banner" class="feedback" role="status" aria-live="polite" hidden></p>
+          </form>
+        </div>
+      </details>
+
+      <footer class="footer">
+        <span>Local 127.0.0.1 only · Zero telemetry</span>
+        <span class="version">v1.0.0</span>
+      </footer>
+    </main>
+  </body>
+</html>

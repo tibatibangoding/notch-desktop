@@ -1,12 +1,39 @@
 {
   "manifest_version": 2,
   "name": "Tiba Tiba Notch — YouTube Music Bridge",
+  "short_name": "TTN YT Music",
   "version": "1.0.0",
   "description": "Connects YouTube Music playback metadata and transport controls from Zen Browser and Firefox to Tiba Tiba Notch on macOS.",
+  "author": "Tiba Tiba Ngoding",
+  "homepage_url": "https://tibatibangoding.dev/tibatibanotch",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png",
+    "128": "icons/icon-128.png"
+  },
+  "browser_action": {
+    "default_title": "Tiba Tiba Notch — YouTube Music Bridge",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    },
+    "default_popup": "popup.html"
+  },
   "browser_specific_settings": {
     "gecko": {
       "id": "ytmusic-bridge@tibatibangoding.dev",
-      "strict_min_version": "109.0"
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
     }
   },
   "permissions": [
@@ -15,13 +42,19 @@
     "http://127.0.0.1/*"
   ],
   "background": {
-    "scripts": ["background.js"],
+    "scripts": [
+      "background.js"
+    ],
     "persistent": false
   },
   "content_scripts": [
     {
-      "matches": ["https://music.youtube.com/*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://music.youtube.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ]
